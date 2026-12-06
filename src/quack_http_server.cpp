@@ -10,6 +10,7 @@
 
 #include "httplib.hpp"
 
+#include <cerrno>
 #include <condition_variable>
 #include <deque>
 #include <unordered_set>
@@ -233,6 +234,13 @@ HttpQuackServer::HttpQuackServer(ClientContext &context_p, const QuackUri &uri_p
 	server->set_keep_alive_max_count(1 << 20);
 	server->set_keep_alive_timeout(NumericCast<time_t>(keep_alive_timeout));
 	server->set_tcp_nodelay(true);
+	// httplib's default options share a port between servers (SO_REUSEPORT), a port in use has to fail the bind
+	server->set_socket_options([](socket_t sock) {
+#ifndef _WIN32
+		// a restarted server can bind while connections of the previous one linger
+		duckdb_httplib_openssl::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+	});
 
 	server->Get("/", [=](const duckdb_httplib_openssl::Request &, duckdb_httplib_openssl::Response &res) {
 		res.set_content("This is a DuckDB Quack RPC endpoint. Use ATTACH 'quack:...' to connect here.\n", "text/plain");
@@ -279,6 +287,23 @@ HttpQuackServer::HttpQuackServer(ClientContext &context_p, const QuackUri &uri_p
 		throw IOException("Failed to instantiate DuckDB server at %s / %s", uri_p.Uri(), uri_p.Http());
 	}
 
+	// httplib binds the next address of the host when one fails. With another server on an earlier address the
+	// clients of this host reach that server, so the bind has to fail instead.
+	bool address_in_use = false;
+	server->set_error_logger([&address_in_use](const duckdb_httplib_openssl::Error &error,
+	                                           const duckdb_httplib_openssl::Request *) {
+		// of two servers that bind before either listens, the second to listen is refused
+		if (error != duckdb_httplib_openssl::Error::BindIPAddress && error != duckdb_httplib_openssl::Error::Listen) {
+			return;
+		}
+#ifdef _WIN32
+		// a listener that holds the address exclusively refuses the bind with WSAEACCES
+		auto native_error = WSAGetLastError();
+		address_in_use = address_in_use || native_error == WSAEADDRINUSE || native_error == WSAEACCES;
+#else
+		address_in_use = address_in_use || errno == EADDRINUSE;
+#endif
+	});
 	bool success;
 	if (uri_p.Port() == 0) {
 		int actual_port = server->bind_to_any_port(uri_p.Host());
@@ -289,6 +314,11 @@ HttpQuackServer::HttpQuackServer(ClientContext &context_p, const QuackUri &uri_p
 		}
 	} else {
 		success = server->bind_to_port(uri_p.Host(), uri_p.Port());
+	}
+	server->set_error_logger(nullptr);
+	if (success && address_in_use) {
+		server->stop();
+		success = false;
 	}
 	if (!success) {
 		throw IOException("Failed to bind DuckDB Quack RPC server to %s (address in use, permission denied, "
