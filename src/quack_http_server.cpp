@@ -290,17 +290,20 @@ HttpQuackServer::HttpQuackServer(ClientContext &context_p, const QuackUri &uri_p
 	// httplib binds the next address of the host when one fails. With another server on an earlier address the
 	// clients of this host reach that server, so the bind has to fail instead.
 	bool address_in_use = false;
-	server->set_error_logger(
-	    [&address_in_use](const duckdb_httplib_openssl::Error &error, const duckdb_httplib_openssl::Request *) {
-		    if (error != duckdb_httplib_openssl::Error::BindIPAddress) {
-			    return;
-		    }
+	server->set_error_logger([&address_in_use](const duckdb_httplib_openssl::Error &error,
+	                                           const duckdb_httplib_openssl::Request *) {
+		// of two servers that bind before either listens, the second to listen is refused
+		if (error != duckdb_httplib_openssl::Error::BindIPAddress && error != duckdb_httplib_openssl::Error::Listen) {
+			return;
+		}
 #ifdef _WIN32
-		    address_in_use = address_in_use || WSAGetLastError() == WSAEADDRINUSE;
+		// a listener that holds the address exclusively refuses the bind with WSAEACCES
+		auto native_error = WSAGetLastError();
+		address_in_use = address_in_use || native_error == WSAEADDRINUSE || native_error == WSAEACCES;
 #else
-		    address_in_use = address_in_use || errno == EADDRINUSE;
+		address_in_use = address_in_use || errno == EADDRINUSE;
 #endif
-	    });
+	});
 	bool success;
 	if (uri_p.Port() == 0) {
 		int actual_port = server->bind_to_any_port(uri_p.Host());
