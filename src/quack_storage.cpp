@@ -27,15 +27,22 @@ QuackStorageExtensionInfo &QuackStorageExtensionInfo::GetState(const DatabaseIns
 QuackServer &QuackStorageExtensionInfo::CreateServer(ClientContext &context, const QuackUri &listen_uri,
                                                      const string &token, const string &ssl_cert_file,
                                                      const string &ssl_key_file) {
+	auto verify_unused = [&](const string &key) {
+		if (servers.find(key) != servers.end()) {
+			throw InvalidInputException("Server already exists for %s", key);
+		}
+	};
+	if (listen_uri.Port() != 0) {
+		// checked before the bind, which fails on an address that this database already serves
+		std::lock_guard<std::mutex> lock(servers_mutex);
+		verify_unused(listen_uri.CanonicalUri());
+	}
 	auto server = make_uniq<HttpQuackServer>(context, listen_uri, token, ssl_cert_file, ssl_key_file);
 
 	auto &actual_uri = server->ListenUri();
 	auto key = actual_uri.CanonicalUri();
 	std::lock_guard<std::mutex> lock(servers_mutex);
-	auto it = servers.find(key);
-	if (it != servers.end()) {
-		throw InvalidInputException("Server already exists for %s", key);
-	}
+	verify_unused(key);
 	servers.emplace(key, std::move(server));
 	return *servers[key];
 }
