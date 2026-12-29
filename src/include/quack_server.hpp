@@ -54,7 +54,7 @@ struct QuackConnection {
 	//! Guards the session state below and the result cache. Never held across a statement.
 	mutex lock;
 	//! Held for a whole statement, because `duckdb_connection` runs one at a time. Only the query
-	//! driver takes it. Request handlers must not.
+	//! driver takes it. Request handlers must not wait for it.
 	mutex execution_lock;
 	unique_ptr<Connection> duckdb_connection;
 	//! Replay cache of the last client query's result stream, null unless quack_enable_reconnects.
@@ -64,6 +64,12 @@ struct QuackConnection {
 	//! Rows held by result_cache
 	atomic<idx_t> cached_rows {DConstants::INVALID_INDEX};
 	string connection_id;
+
+	//! A statement still runs, also when another request already waits for its end.
+	bool IsExecuting() {
+		unique_lock<mutex> guard(execution_lock, std::try_to_lock);
+		return !guard.owns_lock();
+	}
 
 	void SyncCachedRows() {
 		cached_rows = result_cache ? result_cache->retained_rows : DConstants::INVALID_INDEX;
