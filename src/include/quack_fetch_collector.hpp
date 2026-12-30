@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 
@@ -40,6 +41,11 @@ struct QuackResultStream {
 	}
 
 	QuackFetchPayloadBuffer buffer;
+	//! The statement runs in the client's transaction, which an error would end.
+	atomic<bool> in_transaction {false};
+	//! Nobody reads the rest. The collector ends a read at its next chunk, without an error. A statement
+	//! outside a transaction does not start any more.
+	atomic<bool> abandoned {false};
 
 	void SignalBound(vector<LogicalType> types_p, vector<string> names_p) {
 		{
