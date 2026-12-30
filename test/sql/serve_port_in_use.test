@@ -1,0 +1,54 @@
+# name: test/sql/serve_port_in_use.test
+# description: quack_serve fails on a port that the server of another database already listens on
+# group: [sql]
+
+require quack
+
+require httpfs
+
+# another database of the process serves an OS-assigned port, on the first address of localhost
+statement ok quack_db:quack_server_con
+set variable actual_listen_uri = (select listen_uri from quack_serve('quack:localhost:0', token='asdf'));
+
+query I quack_db:quack_server_con
+set variable listen_uri = concat('''', getvariable('actual_listen_uri'), '''');
+
+set variable server <variable:quack_server_con:listen_uri>
+
+statement ok quack_db:quack_server_con
+create table marker as select 'first' as server_name;
+
+# this database has no server there, so only the bind can refuse it, also when localhost has a second address
+statement error
+FROM quack_serve({server}, token='asdf');
+----
+Failed to bind DuckDB Quack RPC server
+
+query I
+SELECT count(*) FROM quack_server_list();
+----
+0
+
+# clients of the port still reach the first server
+query I
+FROM quack_query({server}, 'select server_name from marker', token='asdf');
+----
+first
+
+# once the first server stopped, the port can be served again
+statement ok quack_db:quack_server_con
+call quack_stop({server});
+
+statement ok
+FROM quack_serve({server}, token='asdf');
+
+statement ok
+CREATE TABLE marker AS SELECT 'second' AS server_name;
+
+query I
+FROM quack_query({server}, 'select server_name from marker', token='asdf');
+----
+second
+
+statement ok
+CALL quack_stop({server});
