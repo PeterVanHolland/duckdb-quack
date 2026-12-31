@@ -1,8 +1,10 @@
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/secret/secret.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/table_filter.hpp"
 
@@ -13,8 +15,12 @@
 #include "storage/quack_table.hpp"
 #include "storage/quack_transaction.hpp"
 
+#include <exception>
 #include <queue>
 namespace duckdb {
+
+//! A longer query is checked only up to here for what it leaves in the session
+static constexpr idx_t MAX_CHECKED_QUERY_SIZE = 65536;
 
 static unique_ptr<FunctionData> QuackScanBind(ClientContext &context, TableFunctionBindInput &input,
                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
@@ -69,6 +75,122 @@ static unique_ptr<FunctionData> QuackScanBind(ClientContext &context, TableFunct
 	return bind_data;
 }
 
+//! What a query does to the session that runs it
+struct QuackSessionChanges {
+	//! It changes a setting or creates a temporary table
+	bool has_settings = false;
+	//! It can leave something in the session that the client does not track
+	bool keeps_state = false;
+	bool has_transaction_statement = false;
+	//! The session can be inside of a transaction afterwards
+	bool leaves_transaction = false;
+	//! The session leaves a transaction or joins another one, so it can see another catalog
+	bool ends_transaction = false;
+	bool joins_transaction = false;
+};
+
+//! The word or quoted name that starts at this position in lower case, or another character
+static string GetWord(const string &text, idx_t start) {
+	if (text[start] == '"' || text[start] == '`') {
+		start++;
+	}
+	auto is_word = [&](idx_t pos) {
+		return StringUtil::CharacterIsAlphaNumeric(text[pos]) || text[pos] == '_';
+	};
+	auto end = start + 1;
+	while (is_word(start) && end < text.size() && is_word(end)) {
+		end++;
+	}
+	return StringUtil::Lower(text.substr(start, end - start));
+}
+
+static QuackSessionChanges GetSessionChanges(const string &query, bool is_written_by_user) {
+	QuackSessionChanges result;
+	auto text = Parser::NormalizeSQLString(query);
+	bool is_cut = text.size() > MAX_CHECKED_QUERY_SIZE;
+	bool has_rest = false;
+	if (is_cut) {
+		auto checked_size = MinValue<idx_t>(text.rfind(' ', MAX_CHECKED_QUERY_SIZE), text.size());
+		auto separator = text.find(';', checked_size);
+		has_rest = text.find_first_not_of("; \t\r\n", separator) != string::npos;
+		text.resize(checked_size);
+	}
+	// a SELECT with one of these functions changes a setting
+	static const unordered_set<string> setting_functions {"setseed", "enable_profiling", "disable_profiling"};
+	// a SELECT with one of these functions can change the session or run another text
+	static const unordered_set<string> session_functions {"add_grammar_extension", "remove_grammar_extension",
+	                                                      "share_transaction",     "query",
+	                                                      "quack_query_by_name",   "json_execute_serialized_sql"};
+	static const unordered_set<string> harmless_statements {
+	    "select", "from",   "with",     "values", "table",  "describe", "desc", "show",   "summarize",
+	    "insert", "update", "truncate", "merge",  "delete", "alter",    "drop", "create", "comment"};
+	static const unordered_set<string> setting_statements {"pragma", "use", "$", "connect", "disconnect", "prepare"};
+	static const unordered_set<string> explain_words {"explain", "analyze", "analyse"};
+	bool in_options = false;
+	bool is_explained = false;
+	string first_word;
+	string last_word;
+	for (auto &token : Parser::Tokenize(text)) {
+		if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT ||
+		    token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_STRING_CONSTANT) {
+			continue;
+		}
+		auto word = GetWord(text, token.start);
+		bool is_bracket = word == "(" || word == ")";
+		if (first_word.empty() && word == "(" && explain_words.count(last_word) > 0) {
+			in_options = true;
+		} else if (in_options && harmless_statements.count(word) == 0) {
+			// the options of an EXPLAIN stand in front of its statement
+			in_options = word != ")";
+		} else if (word == ";") {
+			first_word.clear();
+			is_explained = false;
+		} else if (first_word.empty() && explain_words.count(word) > 0) {
+			is_explained = true;
+		} else if (first_word.empty() && !is_bracket) {
+			// the first word tells the type of a statement
+			in_options = false;
+			first_word = word;
+			bool begins_transaction = word == "begin" || word == "start";
+			if (begins_transaction || word == "join" || word == "commit" || word == "end" || word == "rollback" ||
+			    word == "abort") {
+				// only some forms of EXPLAIN run the statement
+				result.has_transaction_statement = true;
+				result.leaves_transaction = begins_transaction || word == "join" || is_explained;
+				result.ends_transaction = result.ends_transaction || !begins_transaction;
+				result.joins_transaction = result.joins_transaction || word == "join";
+			} else if (harmless_statements.count(word) == 0) {
+				result.keeps_state = true;
+				result.has_settings = result.has_settings || setting_statements.count(word) > 0;
+			}
+		} else if (word == "(") {
+			result.has_settings = result.has_settings || setting_functions.count(last_word) > 0;
+			result.keeps_state = result.keeps_state || session_functions.count(last_word) > 0;
+		} else if (first_word == "set" && last_word == "set") {
+			result.has_settings = result.has_settings || word != "global";
+		} else if (word == "pivot" || word == "pivot_wider" || StringUtil::Contains(word, "rejects")) {
+			// they leave a temporary type, or a temporary table with the rejected rows
+			result.keeps_state = true;
+		} else if (first_word == "create" && (word == "temp" || word == "temporary")) {
+			// anywhere else it can be an ordinary name
+			result.has_settings = result.has_settings || last_word == "create" || last_word == "replace";
+			result.keeps_state = true;
+		}
+		last_word = std::move(word);
+	}
+	if (is_cut && is_written_by_user) {
+		result.keeps_state = true;
+		if (has_rest || first_word.empty()) {
+			// a statement begins behind the checked words
+			result.leaves_transaction = true;
+			result.ends_transaction = true;
+			result.joins_transaction = true;
+		}
+	}
+	result.keeps_state = result.keeps_state || result.has_settings;
+	return result;
+}
+
 static unique_ptr<FunctionData> QuackScanBindCatalogName(ClientContext &context, TableFunctionBindInput &input,
                                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
 	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
@@ -101,13 +223,54 @@ static unique_ptr<FunctionData> QuackScanBindCatalogName(ClientContext &context,
 
 	// TODO some of this stuff below is duplicated af
 	auto query = input.inputs[1].GetValue<string>();
+	auto changes = GetSessionChanges(query, !use_transaction);
 	auto bind_data = make_uniq<QuackScanBindData>();
-	bind_data->client_connection = catalog.GetClientConnection();
-	auto client = bind_data->client_connection->Checkout(context);
+	bind_data->client_connection =
+	    catalog.GetClientConnection(context, changes.has_settings || changes.has_transaction_statement);
+	auto &connection = *bind_data->client_connection;
+	catalog.UseSession(context, connection);
+	auto client = connection.Checkout(context);
 	bind_data->query_uuid = UUID::GenerateRandomUUID();
-	auto bind_response = client.Request<PrepareResponseMessage>(
-	    context,
-	    make_uniq<PrepareRequestMessage>(bind_data->client_connection->ConnectionId(), query, bind_data->query_uuid));
+	if (changes.keeps_state || changes.leaves_transaction) {
+		// from now on the session loads the catalog for itself
+		connection.SetSnapshot(catalog.GetSnapshot(connection));
+	}
+	if (changes.has_settings) {
+		connection.SetHasSettings();
+	}
+	if (changes.keeps_state) {
+		connection.SetKeepsState();
+	}
+	if (changes.has_transaction_statement || changes.leaves_transaction) {
+		connection.SetInTransaction(true);
+	}
+	unique_ptr<PrepareResponseMessage> bind_response;
+	std::exception_ptr failure;
+	try {
+		bind_response = client.Request<PrepareResponseMessage>(
+		    context, make_uniq<PrepareRequestMessage>(connection.ConnectionId(), query, bind_data->query_uuid));
+		if (changes.has_transaction_statement && !changes.leaves_transaction && !bind_response->NeedsMoreFetch()) {
+			// the server has run the query to its end
+			connection.SetInTransaction(false);
+		}
+	} catch (...) {
+		failure = std::current_exception();
+	}
+	bool changes_catalog = refresh_catalog;
+	if (refresh_catalog) {
+		// the PREPARE has run the query, so our snapshot of the remote catalog is out of date
+		catalog.MarkChanged(context);
+	}
+	if (changes.ends_transaction && catalog.InvalidateSession(context, connection, changes.joins_transaction)) {
+		changes_catalog = true;
+	}
+	if (failure) {
+		std::rethrow_exception(failure);
+	}
+	if (changes_catalog && bind_response->NeedsMoreFetch()) {
+		// the statements behind the first rows still run
+		bind_data->catalog_version = catalog.VersionCounter();
+	}
 
 	return_types = bind_response->Types();
 	for (auto &col_name : bind_response->Names()) {
@@ -119,11 +282,6 @@ static unique_ptr<FunctionData> QuackScanBindCatalogName(ClientContext &context,
 	bind_data->results = std::move(bind_response->MutableResults());
 	bind_data->needs_more_fetch = bind_response->NeedsMoreFetch();
 	bind_data->query_uuid = bind_response->QueryUUID();
-	if (refresh_catalog) {
-		// the query was a statement pushed down by the RemotePushdownOptimizer - the server has already
-		// executed it (PREPARE runs the query), so our snapshot of the remote catalog is out of date
-		catalog.Invalidate();
-	}
 	return bind_data;
 }
 
@@ -244,7 +402,7 @@ static bool ReconnectsEnabled(ClientContext &context) {
 }
 
 unique_ptr<GlobalTableFunctionState> QuackScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-	auto &bind_data = input.bind_data->Cast<QuackScanBindData>();
+	auto &bind_data = input.bind_data->CastNoConst<QuackScanBindData>();
 
 	// For the catalog path (ATTACH), LookupEntry only prepares without executing
 	// to avoid the server-side result being overwritten by subsequent lookups.
@@ -265,10 +423,12 @@ unique_ptr<GlobalTableFunctionState> QuackScanInitGlobal(ClientContext &context,
 		auto &client_connection = *bind_data.client_connection;
 		auto client = client_connection.Checkout(context);
 		query_uuid = UUID::GenerateRandomUUID();
+		bind_data.query_uuid = query_uuid;
 		auto message = make_uniq<PrepareRequestMessage>(client_connection.ConnectionId(), query, query_uuid);
 		auto &table = bind_data.table_entry->Cast<QuackTableCatalogEntry>();
 		auto response_message = table.SelectColumns(context, client, std::move(message), input.column_indexes);
 		needs_more_fetch = response_message->NeedsMoreFetch();
+		bind_data.completed = !needs_more_fetch;
 		// fetch the result
 		for (auto &chunk_ref : response_message->MutableResults()) {
 			auto &chunk = chunk_ref->Chunk();
@@ -327,7 +487,7 @@ static void SendAcknowledgement(ClientContext &context, QuackScanGlobalState &gl
 
 static void FinishScan(ClientContext &context, QuackScanGlobalState &global_state, QuackScanLocalState &local_state,
                        QuackScanBindData &bind_data) {
-	bind_data.completed = true;
+	bind_data.SetCompleted();
 	if (local_state.finish_reported) {
 		return;
 	}

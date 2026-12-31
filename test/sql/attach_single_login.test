@@ -1,0 +1,177 @@
+# name: test/sql/attach_single_login.test
+# description: an attached database logs in once and opens its other sessions with the one that it has
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+create table t as select 42 i
+
+statement ok quack_db:quack_server_con
+create sequence logins
+
+statement ok quack_db:quack_server_con
+create macro count_logins(id, client_token, expected) as nextval('logins') > 0 and client_token = expected
+
+statement ok quack_db:quack_server_con
+set global quack_authentication_function = 'count_logins'
+
+statement ok
+attach {server} as rpc (token 'asdf', heartbeat_timeout 3600)
+
+query I con2
+from rpc.t
+----
+42
+
+query II quack_db:quack_server_con
+select (select count(*) from quack_active_connections()), currval('logins')
+----
+2	1
+
+# the authorization function gets the id that the authentication function has accepted
+statement ok
+set variable accepted_id = quack_connection_id('rpc')
+
+set variable accepted_id <variable:accepted_id>
+
+statement ok quack_db:quack_server_con
+create macro only_accepted(id, query) as id = '{accepted_id}'
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'only_accepted'
+
+query I con3
+from rpc.t
+----
+42
+
+query I con3
+select quack_connection_id('rpc') = '{accepted_id}'
+----
+false
+
+statement error
+from quack_query({server}, 'from t', token = 'asdf')
+----
+Authorization failed
+
+# that session stays when its client connection ends, but not its transaction, and nobody else sees the tables of that
+statement ok
+create table one_row as select 1 j
+
+statement ok
+from quack_query_by_name('rpc', 'create table pairs as select 1 a, 100 b', refresh_catalog := true)
+
+statement ok
+from quack_query_by_name('rpc', 'begin; create or replace table pairs as select 200 b, 2 a', refresh_catalog := true)
+
+query II
+select a, b from rpc.pairs, one_row
+----
+2	200
+
+reconnect
+
+statement ok
+BEGIN
+
+statement ok
+insert into rpc.pairs(a, b) select 3, 300 from one_row
+
+query II
+select a, b from rpc.pairs, one_row order by all
+----
+1	100
+3	300
+
+statement ok
+COMMIT
+
+query I
+select quack_connection_id('rpc') = '{accepted_id}'
+----
+true
+
+# nobody else gets its settings
+statement ok quack_db:quack_server_con
+create macro only_active(id, query) as (select count(*) = 1 from quack_active_connections() where connection_id = id)
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'only_active'
+
+# also when the text is too long for a look at its words
+foreach padding 0 65536
+
+statement ok
+from quack_query_by_name('rpc', repeat(' ', {padding}) || 'set variable kept = 5; begin; update t set i = 0')
+
+reconnect
+
+statement ok quack_db:quack_server_con
+update t set i = 43
+
+query I con3
+from rpc.t
+----
+43
+
+query I
+from quack_query_by_name('rpc', 'select getvariable(''kept'')')
+----
+NULL
+
+endloop
+
+statement ok quack_db:quack_server_con
+reset global quack_authorization_function
+
+# no login is necessary any more, also after a BEGIN that the server refuses or a transaction that fails
+statement ok quack_db:quack_server_con
+create macro refuse_login(id, client_token, expected) as false
+
+statement ok quack_db:quack_server_con
+set global quack_authentication_function = 'refuse_login'
+
+statement ok quack_db:quack_server_con
+create macro refuse_begin(id, query) as query <> 'BEGIN TRANSACTION'
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'refuse_begin'
+
+statement ok
+set variable own_id = quack_connection_id('rpc')
+
+statement error
+insert into rpc.t values (44)
+----
+Authorization failed
+
+query I
+select quack_connection_id('rpc') = getvariable('own_id')
+----
+true
+
+statement ok quack_db:quack_server_con
+reset global quack_authorization_function
+
+statement error
+from quack_query_by_name('rpc', 'begin; from missing; commit')
+----
+Table with name missing does not exist
+
+reconnect
+
+concurrentloop threadid 0 8
+
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = {threadid}')
+
+query I
+from quack_query_by_name('rpc', 'select getvariable(''kept'') = {threadid} from t')
+----
+true
+
+endloop
+
+include test/template/quack_teardown.test_template

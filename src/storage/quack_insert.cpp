@@ -74,7 +74,10 @@ unique_ptr<GlobalSinkState> QuackInsert::GetGlobalSinkState(ClientContext &conte
 	} else {
 		auto &quack_schema = schema.get_mutable()->Cast<QuackSchemaCatalogEntry>();
 		auto &quack_catalog = quack_schema.catalog.Cast<QuackCatalog>();
+		// another thread of the statement does not load the catalog that this changes, which would end the INSERT
+		auto guard = QuackTransaction::Get(context, quack_catalog).LockCatalog();
 		auto entry = quack_schema.CreateTable(CatalogTransaction(quack_catalog, context), *info);
+		quack_catalog.GetConnectionPool().SetStatementUse(context, QuackStatementUse::CATALOG);
 		table_entry = &entry->Cast<QuackTableCatalogEntry>();
 	}
 
@@ -104,20 +107,25 @@ unique_ptr<GlobalSinkState> QuackInsert::GetGlobalSinkState(ClientContext &conte
 
 	// inline_rows = 0, because the statement waits for our batches and has no row to answer with. The
 	// scan registers the stream while it binds, so PREPARE must land before the first batch.
-	auto client = quack_catalog.GetClientConnection()->Checkout(context);
-	if (table) {
-		// a statement that writes all columns can go by their order
-		auto has_all_columns = columns.size() == table->GetColumns().PhysicalColumnCount();
-		auto query = StringUtil::Format("SELECT %s FROM %s LIMIT 0", has_all_columns ? "*" : column_names, remote_name);
-		VerifyColumns(context, client, *table_entry, quack_catalog.GetConnectionId(), query,
-		              has_all_columns ? vector<ColumnIndex>() : columns);
-	}
-	auto prepare = make_uniq<PrepareRequestMessage>(quack_catalog.GetConnectionId(), sql, query_uuid);
+	auto connection = quack_catalog.GetClientConnection(context);
+	auto prepare = make_uniq<PrepareRequestMessage>(connection->ConnectionId(), sql, query_uuid);
 	prepare->SetInlineRows(optional_idx(0));
-	client.Request<PrepareResponseMessage>(context, std::move(prepare));
-
-	auto emitter = MakeQuackSendDataEmitter(context, *table_entry, std::move(stream_id), query_uuid, debug_delay_ms,
-	                                        debug_duplicate_sends, debug_drop_batch);
+	unique_ptr<QuackBatchEmitter> emitter;
+	{
+		auto client = connection->Checkout(context);
+		if (table) {
+			// a statement that writes all columns can go by their order
+			auto has_all_columns = columns.size() == table->GetColumns().PhysicalColumnCount();
+			auto query =
+			    StringUtil::Format("SELECT %s FROM %s LIMIT 0", has_all_columns ? "*" : column_names, remote_name);
+			VerifyColumns(context, client, *table_entry, connection->ConnectionId(), query,
+			              has_all_columns ? vector<ColumnIndex>() : columns);
+		}
+		// it cancels the statement when the PREPARE fails, over this client, which goes back first
+		emitter = MakeQuackSendDataEmitter(context, connection, std::move(stream_id), query_uuid, debug_delay_ms,
+		                                   debug_duplicate_sends, debug_drop_batch);
+		client.Request<PrepareResponseMessage>(context, std::move(prepare));
+	}
 	return MakeQuackRebalancerGlobalState(context, types, order_mode, std::move(emitter));
 }
 

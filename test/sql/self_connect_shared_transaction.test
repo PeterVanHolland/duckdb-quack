@@ -1,0 +1,140 @@
+# name: test/sql/self_connect_shared_transaction.test
+# description: the statements of a shared transaction do not wait for each other when its server is in the same database
+# group: [sql]
+
+require quack
+
+require httpfs
+
+test-env QUACK_SERVER quack:localhost
+
+statement ok
+set variable listen_uri = (select '''' || listen_uri || '''' from quack_serve('{QUACK_SERVER}:0', token = 'asdf'))
+
+set variable server <variable:listen_uri>
+
+# the BEGIN of the shared transaction takes long
+statement ok
+create macro slow_begin(id, query) as case when query = 'BEGIN TRANSACTION' then sleep_ms(1500) is null or true else true end
+
+statement ok
+set global quack_authorization_function = 'slow_begin'
+
+statement ok con1
+attach {server} as qk (token 'asdf')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+set variable transaction_id = share_transaction()
+
+# a server session takes part in the transaction as well
+statement ok con1
+from quack_query_by_name('qk', format('join transaction ''{}''', getvariable('transaction_id')))
+
+set variable transaction_id <variable:con1:transaction_id>
+
+concurrentloop threadid 0 2
+
+statement ok
+JOIN TRANSACTION '{transaction_id}'
+
+onlyif threadid=0
+statement error
+from quack_query_by_name('qk', 'select sleep_ms(1000); from quack_query_by_name(''qk'', ''select 1'', use_transaction := true)')
+----
+<REGEX>:.*(superseded by a new query|A statement cannot route back through its own connection).*
+
+onlyif threadid=1
+sleep 300 milliseconds
+
+onlyif threadid=1
+statement maybe
+from quack_query_by_name('qk', 'select 2', use_transaction := true)
+----
+<REGEX>:.*(Current transaction is aborted|A statement cannot route back through its own connection).*
+
+endloop
+
+statement ok con1
+ROLLBACK
+
+query I con2
+from quack_query_by_name('qk', 'select 42')
+----
+42
+
+statement ok
+reset global quack_authorization_function
+
+statement ok
+create table t(i int)
+
+statement ok
+create table one_row as select 5 i
+
+statement ok
+call quack_clear_cache()
+
+# the server session of another connection leaves the transaction last and ends it on the server
+statement ok con4
+BEGIN
+
+statement ok con4
+from quack_query_by_name('qk', 'insert into t values (1)', use_transaction := true)
+
+statement ok con4
+set variable transaction_id = share_transaction()
+
+set variable transaction_id <variable:con4:transaction_id>
+
+statement ok con5
+from quack_query_by_name('qk', 'join transaction ''{transaction_id}''')
+
+statement ok con4
+COMMIT
+
+statement ok con5
+from quack_query_by_name('qk', 'rollback')
+
+# the next statement of the connection that began it runs outside of the transaction
+statement ok con4
+insert into qk.t select i from one_row
+
+query I con6
+select string_agg(i, ' ' order by i) from t
+----
+5
+
+statement ok con4
+BEGIN
+
+statement ok con4
+from quack_query_by_name('qk', 'insert into t values (1)', use_transaction := true)
+
+statement ok con4
+set variable transaction_id = share_transaction()
+
+set variable transaction_id <variable:con4:transaction_id>
+
+statement ok con5
+from quack_query_by_name('qk', 'join transaction ''{transaction_id}''')
+
+statement ok con4
+COMMIT
+
+statement ok con5
+from quack_query_by_name('qk', 'commit')
+
+# the next statement of the connection that began it runs outside of the transaction
+statement ok con4
+insert into qk.t select i from one_row
+
+query I con6
+select string_agg(i, ' ' order by i) from t
+----
+1 5 5
+
+statement ok
+call quack_stop({server})

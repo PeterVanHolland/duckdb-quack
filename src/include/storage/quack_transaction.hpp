@@ -10,6 +10,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/transaction/transaction.hpp"
+#include "quack_client.hpp"
 #include "storage/quack_schema.hpp"
 
 namespace duckdb {
@@ -33,18 +34,51 @@ public:
 	static QuackTransaction &Get(ClientContext &context, Catalog &catalog);
 	static QuackTransaction &Get(CatalogTransaction transaction);
 
+	//! The connection that began the transaction on the server. Fails when the settings of another client context would
+	//! apply to the statement
+	shared_ptr<QuackClientConnection> GetConnection(ClientContext &context, bool needs_own_session);
 	unique_ptr<ColumnDataCollection> Query(ClientContext &context, const string &query);
 
-	idx_t StartVersion() const {
-		return start_version;
+	//! The transaction runs on the server
+	bool IsStarted() const {
+		return transaction_state == QuackTransactionState::TRANSACTION_STARTED;
 	}
-	void Retain(shared_ptr<QuackSchemaSet> snapshot);
+	//! The catalog of a session that can see another one than the committed one, null when this client context has none
+	optional_ptr<QuackSchemaSet> GetOwnSchemas(ClientContext &context);
+	//! Whether the catalog that the transaction has shows every change so far
+	bool IsCurrent();
+	//! No other thread loads a catalog for the transaction while the caller holds this lock
+	unique_lock<std::recursive_mutex> LockCatalog();
+	//! The transaction changed the catalog on the server, the others see that after the COMMIT
+	void MarkCatalogChanged();
+	bool ChangedCatalog() const {
+		return catalog_changes > 0;
+	}
+
+	//! Keep a catalog alive, entries of it are in use
+	void Retain(shared_ptr<QuackSchemaSet> schemas);
 	optional_ptr<CatalogEntry> Retain(unique_ptr<CatalogEntry> entry);
 
 private:
+	//! Commit the transaction on the server or roll it back
+	void End(ClientContext &context, const string &statement);
+	idx_t CatalogVersion() const;
+	//! Load the catalog of the session again when it has changed. A statement that keeps its catalog and an aborted
+	//! transaction go on with the former one
+	void LoadChanges(ClientContext &context, const QuackClientConnection &target, QuackSnapshot &current);
+
+private:
 	QuackCatalog &quack_catalog;
-	QuackTransactionState transaction_state;
-	idx_t start_version;
+	atomic<QuackTransactionState> transaction_state;
+	mutex start_lock;
+	//! The one that began the transaction, there before the transaction counts as started
+	shared_ptr<QuackClientConnection> connection;
+	//! The catalog as the transaction sees it
+	QuackSnapshot snapshot;
+	atomic<idx_t> catalog_changes {0};
+	std::recursive_mutex load_lock;
+	//! Whether the holder of the load lock loads a catalog
+	bool loads_snapshot = false;
 	mutex retained_lock;
 	vector<shared_ptr<QuackSchemaSet>> retained_snapshots;
 	vector<unique_ptr<CatalogEntry>> retained_entries;

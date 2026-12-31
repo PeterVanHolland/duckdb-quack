@@ -1,0 +1,115 @@
+# name: test/sql/connection_id_rows.test
+# description: quack_connection_id returns the session of each row
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok
+attach {server} as a (token 'asdf')
+
+statement ok
+attach {server} as b (token 'asdf')
+
+query II
+select name, quack_connection_id(name) = quack_connection_id('b')
+from (values ('a'), ('b'), (null), ('b')) t(name)
+----
+a	false
+b	true
+NULL	NULL
+b	true
+
+# the threads of a statement open one session
+query I con2
+select count(distinct quack_connection_id('b')) from range(1000000)
+----
+1
+
+# a prepared statement returns the session of its connection, or the one that runs a shared transaction
+statement ok
+prepare id_of_b as select quack_connection_id('b')
+
+statement ok
+set variable own_id = quack_connection_id('b')
+
+set variable own_id <variable:own_id>
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL quack_query_by_name('b', 'select 1', use_transaction := true)
+
+statement ok con1
+set variable shared_id = quack_connection_id('b')
+
+set variable shared_id <variable:con1:shared_id>
+
+statement ok con1
+set variable transaction_id = share_transaction()
+
+set variable transaction_id <variable:con1:transaction_id>
+
+statement ok
+JOIN TRANSACTION '{transaction_id}'
+
+query I
+execute id_of_b
+----
+{shared_id}
+
+statement ok
+COMMIT
+
+query I
+execute id_of_b
+----
+{own_id}
+
+statement ok con1
+ROLLBACK
+
+# a connection without a session gets an error
+statement ok
+from quack_query_by_name('b', 'set variable kept = 5')
+
+statement ok
+set variable own_id = quack_connection_id('b')
+
+statement ok
+BEGIN
+
+statement ok
+CALL quack_query_by_name('b', 'select 1', use_transaction := true)
+
+statement ok
+set variable transaction_id = share_transaction()
+
+set variable transaction_id <variable:transaction_id>
+
+statement ok con1
+JOIN TRANSACTION '{transaction_id}'
+
+statement ok
+COMMIT
+
+statement error
+select quack_connection_id('b')
+----
+Binder Error: The session of this connection
+
+statement ok con1
+COMMIT
+
+query I
+select quack_connection_id('b') = getvariable('own_id')
+----
+true
+
+statement ok
+detach a
+
+statement ok
+detach b
+
+include test/template/quack_teardown.test_template

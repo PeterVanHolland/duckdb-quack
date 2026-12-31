@@ -9,16 +9,13 @@
 #pragma once
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/thread.hpp"
+#include "storage/quack_connection_pool.hpp"
 #include "storage/quack_schema.hpp"
 
 #include <condition_variable>
 
 namespace duckdb {
-
-class QuackCatalog;
-class QuackClient;
-class QuackClientConnection;
-class QuackClientEndpoint;
 
 class QuackCatalog : public Catalog {
 public:
@@ -79,36 +76,59 @@ public:
 		return GetDBPath();
 	}
 
-	unique_ptr<ColumnDataCollection> ExecuteCommandInternal(ClientContext &context, const string &query);
-	const string &GetConnectionId();
+	unique_ptr<ColumnDataCollection>
+	ExecuteCommandInternal(ClientContext &context, const QuackClientConnection &connection, const string &query);
 
-	shared_ptr<QuackClientConnection> GetClientConnection();
+	QuackConnectionPool &GetConnectionPool() {
+		return *connection_pool;
+	}
+	//! The connection for the next statement of this client context. Fails when a connection that shares the
+	//! transaction has settings of its own
+	shared_ptr<QuackClientConnection> GetClientConnection(ClientContext &context, bool needs_own_session = false);
 
 	void Refresh(ClientContext &context);
+	//! The committed catalog has changed on the server, the next lookup loads it
 	void Invalidate();
-	void InvalidateIfChangedSince(idx_t version);
-	idx_t InvalidatedVersion();
+	idx_t InvalidatedVersion() const;
+	//! Counts the changes of the committed catalog, a query can hold it longer than the database lives
+	shared_ptr<atomic<idx_t>> VersionCounter() const {
+		return invalidated_version;
+	}
+	//! A statement of this client context has changed the catalog on the server
+	void MarkChanged(ClientContext &context);
+	//! The running statement sends a query over this connection. It goes on with the catalog that a lookup would find
+	//! now, when that one shows every change so far
+	void UseSession(ClientContext &context, const QuackClientConnection &connection);
+	//! The catalog as this connection sees it
+	shared_ptr<QuackSchemaSet> LoadSnapshot(ClientContext &context, const QuackClientConnection &connection);
+	//! The catalog that the session of this connection has loaded last, or the committed one when it has none of its
+	//! own
+	QuackSnapshot GetSnapshot(const QuackClientConnection &connection);
+	//! The session of this connection can have left a transaction or joined another one, so it can see another catalog.
+	//! Returns whether the committed catalog can have changed with that
+	bool InvalidateSession(ClientContext &context, QuackClientConnection &connection, bool joins_transaction = false);
 
 private:
+	//! The transaction of this client context when it runs on the server
+	optional_ptr<QuackTransaction> FindStartedTransaction(ClientContext &context);
+
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 
 	//! Build the "quack_query_by_name" table function call that runs "sql" on the server. Statements pushed
 	//! down by the RemotePushdownOptimizer change the remote catalog, so they ask for a catalog refresh
 	unique_ptr<TableRef> CreateRemoteQueryRef(const string &sql, bool refresh_catalog, bool use_transaction = true);
 
-	QuackLoadCatalogData LoadCatalog(ClientContext &context);
 	QuackSchemaSet &GetSchemas(ClientContext &context);
 	shared_ptr<QuackSchemaSet> AcquireSnapshot(ClientContext &context);
-	bool ServesOwnConnection(ClientContext &context);
 
 private:
-	shared_ptr<QuackClientConnection> client_connection;
+	shared_ptr<QuackConnectionPool> connection_pool;
 	mutex snapshot_lock;
 	std::condition_variable snapshot_loaded;
-	shared_ptr<QuackSchemaSet> snapshot;
-	idx_t invalidated_version = 0;
-	idx_t loaded_version = 0;
-	optional_ptr<ClientContext> loading_context;
+	QuackSnapshot snapshot;
+	shared_ptr<atomic<idx_t>> invalidated_version = make_shared_ptr<atomic<idx_t>>(idx_t(0));
+	bool is_loading = false;
+	thread_id loading_thread;
 };
 
 } // namespace duckdb

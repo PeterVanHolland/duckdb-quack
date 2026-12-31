@@ -244,8 +244,9 @@ class ConnectionRequestMessage : public QuackMessage {
 public:
 	static constexpr MessageType TYPE = MessageType::CONNECTION_REQUEST;
 
-	explicit ConnectionRequestMessage(const string &auth_string_p, string client_id_p,
-	                                  idx_t heartbeat_timeout_seconds_p);
+	//! A client can name a connection that it has instead of a new login. An older server ignores that
+	ConnectionRequestMessage(const string &auth_string_p, string client_id_p, idx_t heartbeat_timeout_seconds_p,
+	                         string known_connection_id_p = string());
 
 public:
 	const string &AuthString() const {

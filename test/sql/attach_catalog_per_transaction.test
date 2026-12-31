@@ -1,0 +1,616 @@
+# name: test/sql/attach_catalog_per_transaction.test
+# description: a transaction sees its own changes of the catalog, other connections see them after the COMMIT
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok
+attach {server} as rpc (token 'asdf')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+create table rpc.mine as select 1 i
+
+# another connection reloads the catalog
+statement ok con2
+create table rpc.theirs as select 2 i
+
+query I con2
+from rpc.theirs
+----
+2
+
+statement error con2
+from rpc.mine
+----
+Table with name mine does not exist
+
+statement ok con2
+CALL quack_clear_cache()
+
+query I con1
+from rpc.mine
+----
+1
+
+statement ok con1
+COMMIT
+
+query I con2
+from rpc.mine
+----
+1
+
+query I con1
+from rpc.theirs
+----
+2
+
+# a transaction that is older than a table does not hide it from other connections
+statement ok con1
+BEGIN
+
+query I con1
+from rpc.mine
+----
+1
+
+statement ok con2
+create table rpc.later as select 3 i
+
+statement ok con1
+create table rpc.temporary_name as select 4 i
+
+statement error con1
+from rpc.later
+----
+Table with name later does not exist
+
+query I con2
+from rpc.later
+----
+3
+
+statement ok con1
+ROLLBACK
+
+query I con1
+from rpc.later
+----
+3
+
+statement error con2
+from rpc.temporary_name
+----
+Table with name temporary_name does not exist
+
+# a reload inside of a transaction is one for the others too
+statement ok con1
+BEGIN
+
+statement ok con1
+insert into rpc.mine values (14)
+
+statement ok quack_db:quack_server_con
+create table by_server as select 14 i
+
+statement ok con1
+CALL quack_clear_cache()
+
+query I con2
+from rpc.by_server
+----
+14
+
+statement ok con1
+ROLLBACK
+
+# so are the changes that the pushdown of whole statements does not send
+statement ok con1
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok con1
+create schema rpc.plain
+
+statement ok con2
+create table rpc.plain.numbers as select 14 i
+
+statement ok con1
+create view rpc.plain.v as select 15 i
+
+query I con2
+from rpc.plain.v
+----
+15
+
+statement ok con1
+drop view rpc.plain.v
+
+query I con2
+select count(*) from duckdb_views() where database_name = 'rpc' and view_name = 'v'
+----
+0
+
+statement ok con1
+RESET disabled_optimizers
+
+# a session in a transaction of its own does not share what it sees
+statement ok con1
+from quack_query_by_name('rpc', 'begin; create table by_hand as select 5 i')
+
+statement ok con1
+CALL quack_clear_cache()
+
+query I con2
+select count(*) from duckdb_tables() where table_name = 'by_hand'
+----
+0
+
+statement ok con1
+from quack_query_by_name('rpc', 'rollback')
+
+# other connections see its changes after the COMMIT, also when an EXPLAIN runs that
+foreach options analyze analyse (analyze)
+
+statement ok con1
+from quack_query_by_name('rpc', 'begin')
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table explained as select 15 i', refresh_catalog := true)
+
+query I con2
+select count(*) from duckdb_tables() where table_name = 'explained'
+----
+0
+
+statement ok con1
+from quack_query_by_name('rpc', 'explain {options} commit')
+
+query I con2
+from rpc.explained
+----
+15
+
+statement ok con1
+drop table rpc.explained
+
+endloop
+
+# neither an EXPLAIN that only shows the plan nor a COMMIT that the server refuses ends the transaction
+statement ok quack_db:quack_server_con
+create table commits as select false as are_allowed
+
+statement ok quack_db:quack_server_con
+create macro refuse_commit(id, query) as query <> 'commit' or (select are_allowed from commits)
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_commit'
+
+statement ok con1
+from quack_query_by_name('rpc', 'begin')
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table explained as select 16 i', refresh_catalog := true)
+
+statement ok con1
+from quack_query_by_name('rpc', 'explain commit')
+
+statement error con1
+from quack_query_by_name('rpc', 'commit')
+----
+Authorization failed
+
+query I con2
+select count(*) from duckdb_tables() where table_name = 'explained'
+----
+0
+
+statement ok quack_db:quack_server_con
+update commits set are_allowed = true
+
+statement ok con1
+from quack_query_by_name('rpc', 'commit')
+
+query I con2
+from rpc.explained
+----
+16
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+# a statement that changes the catalog and then fails is followed by a reload too
+statement error con1
+CALL quack_query_by_name('rpc', 'drop table explained; select error(''too late'')', refresh_catalog := true)
+----
+too late
+
+query I con2
+select count(*) from duckdb_tables() where table_name = 'explained'
+----
+0
+
+# a COMMIT sent as written ends the transaction of the client on the server
+statement ok con1
+BEGIN
+
+statement ok con1
+create table rpc.committed_by_hand as select 17 i
+
+statement ok con1
+from quack_query_by_name('rpc', 'commit')
+
+query I con2
+from rpc.committed_by_hand
+----
+17
+
+# behind it each statement commits on its own
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table behind_commit as select 18 i', refresh_catalog := true)
+
+query I con2
+from rpc.behind_commit
+----
+18
+
+statement error con1
+COMMIT
+----
+no transaction is active
+
+# a ROLLBACK sent as written shows the transaction of the client what the others have changed
+statement ok con1
+create table one as select 1 o
+
+statement ok con1
+create table rpc.turned as select 1 a, 2 b
+
+statement ok con1
+BEGIN
+
+statement ok con1
+insert into rpc.committed_by_hand from one
+
+statement ok con2
+create or replace table rpc.turned as select b, a from rpc.turned
+
+query II con1
+select a, b from rpc.turned, one
+----
+1	2
+
+statement ok con1
+from quack_query_by_name('rpc', 'rollback')
+
+query II con1
+select a, b from rpc.turned, one
+----
+1	2
+
+statement error con1
+COMMIT
+----
+no transaction is active
+
+# a statement sent as written changes the catalog inside of the transaction that runs on the server
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'select 1', use_transaction := true)
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table added as select 6 i', refresh_catalog := true)
+
+statement ok con2
+CALL quack_clear_cache()
+
+statement ok con1
+COMMIT
+
+query I con2
+from rpc.added
+----
+6
+
+# the transaction runs on the server only when a statement needs it
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table added_outside as select 7 i', refresh_catalog := true)
+
+query I con2
+from rpc.added_outside
+----
+7
+
+statement ok con1
+create table rpc.added_inside as select 8 i
+
+query I con1
+from rpc.added_inside
+----
+8
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table added_unseen as select 9 i', use_transaction := true)
+
+statement ok con1
+CALL quack_clear_cache()
+
+query I con1
+from rpc.added_unseen
+----
+9
+
+statement ok con1
+COMMIT
+
+# other connections see the change of a statement sent as written after the COMMIT and a reload
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table added_quietly as select 12 i', use_transaction := true)
+
+statement ok con1
+CALL quack_clear_cache()
+
+query I con2
+select count(*) from duckdb_tables() where table_name = 'added_quietly'
+----
+0
+
+statement ok con1
+COMMIT
+
+query I con2
+from rpc.added_quietly
+----
+12
+
+# a transaction loads the catalog again only behind a change, and the scan of a small table needs no CANCEL
+statement ok
+create table one_row as select 1 j
+
+statement ok quack_db:quack_server_con
+CALL enable_logging('Quack', storage = 'memory')
+
+statement ok con3
+BEGIN
+
+query I con3
+select i from rpc.mine join one_row on i = j limit 1
+----
+1
+
+statement ok con3
+CALL quack_query_by_name('rpc', 'select 1', use_transaction := true)
+
+query I con3
+select i from rpc.mine join one_row on i = j limit 1
+----
+1
+
+# neither does an insert of local rows
+statement ok con3
+insert into rpc.mine select j + 1 from one_row
+
+query II quack_db:quack_server_con
+select count(*) filter (where contains(query, 'duckdb_views()')), count(*) filter (where message_type = 'CANCEL_REQUEST')
+from duckdb_logs_parsed('Quack') where response_type is not null
+----
+0	0
+
+statement ok con3
+create table rpc.added_once as select 13 i
+
+loop i 0 3
+
+query I con3
+from rpc.added_once
+----
+13
+
+query I con2
+select count(*) from duckdb_tables() where table_name = 'added_once'
+----
+0
+
+endloop
+
+statement ok con3
+COMMIT
+
+query II quack_db:quack_server_con
+select count(*) filter (where contains(query, 'duckdb_views()')), count(*) filter (where message_type = 'CANCEL_REQUEST')
+from duckdb_logs_parsed('Quack') where response_type is not null
+----
+1	0
+
+statement ok quack_db:quack_server_con
+CALL disable_logging()
+
+# a load that fails is repeated by the next statement
+statement ok quack_db:quack_server_con
+create macro is_long(s) as length(s) > 2
+
+statement ok con1
+SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'
+
+statement ok con1
+BEGIN
+
+statement ok con1
+create table rpc.added_last as select 10 i
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'create table checked_by_macro(s varchar check (is_long(s)))', use_transaction := true)
+
+statement error con1
+from rpc.added_last
+----
+Failed to bind remote table
+
+statement ok con1
+CALL quack_query_by_name('rpc', 'drop table checked_by_macro', use_transaction := true)
+
+query I con1
+from rpc.added_last
+----
+10
+
+statement ok con1
+COMMIT
+
+statement ok con1
+RESET default_transaction_invalidation_policy
+
+# the load of a catalog looks up functions in the catalog itself
+statement ok quack_db:quack_server_con
+create table checked(s varchar check (length(s) > 2))
+
+statement ok con1
+USE rpc
+
+statement ok con1
+BEGIN
+
+statement ok con1
+create table beside_checked as select 11 i
+
+query I con1
+from beside_checked
+----
+11
+
+statement ok con1
+COMMIT
+
+statement ok con1
+USE memory
+
+# client connections that share a transaction wait for the one that loads its catalog
+statement ok con1
+BEGIN
+
+statement ok con1
+create table rpc.shared_first as select 7 i
+
+query I con1
+from rpc.shared_first
+----
+7
+
+statement ok con1
+create table rpc.shared_second as select 8 i
+
+statement ok con1
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con1:txid>
+
+statement ok quack_db:quack_server_con
+create macro slow_listing(id, query) as case when contains(query, 'duckdb_views()') then sleep_ms(1000) is null or true else true end
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'slow_listing'
+
+concurrentloop threadid 0 2
+
+statement ok
+JOIN TRANSACTION '{txid}'
+
+onlyif threadid=1
+sleep 300 milliseconds
+
+query I
+select count(*) from duckdb_tables() where database_name = 'rpc' and table_name = 'shared_second'
+----
+1
+
+statement ok
+COMMIT
+
+endloop
+
+statement ok con1
+COMMIT
+
+# a statement finds what it has made when another connection loads the catalog at the same time
+statement ok quack_db:quack_server_con
+create or replace macro slow_begin(id, query) as case when query = 'BEGIN TRANSACTION' then sleep_ms(800) is null or true else true end
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'slow_begin'
+
+statement ok
+attach ':memory:' as source
+
+statement ok
+create schema source.copied
+
+statement ok
+create table source.copied.t(i INT)
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+copy from database source to rpc (schema)
+
+onlyif threadid=1
+sleep 300 milliseconds
+
+onlyif threadid=1
+statement ok
+CALL quack_clear_cache()
+
+endloop
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'slow_listing'
+
+# a statement does not wait as long as another connection goes on changing the catalog
+statement ok quack_db:quack_server_con
+create or replace macro slow_listing(id, query) as case when contains(query, 'duckdb_views()') then sleep_ms(50) is null or true else true end
+
+statement ok quack_db:quack_server_con
+CALL enable_logging('Quack', storage = 'memory')
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+loop i 0 60
+
+onlyif threadid=0
+statement ok
+CALL quack_query_by_name('rpc', 'select 1', refresh_catalog := true)
+
+onlyif threadid=0
+sleep 10 milliseconds
+
+endloop
+
+onlyif threadid=1
+sleep 100 milliseconds
+
+onlyif threadid=1
+query I
+select i from rpc.mine join one_row on i = j
+----
+1
+
+endloop
+
+query I quack_db:quack_server_con
+select max(timestamp) filter (where contains(query, 'main.mine')) < max(timestamp) filter (where query = 'select 1')
+from duckdb_logs_parsed('Quack')
+----
+true
+
+include test/template/quack_teardown.test_template

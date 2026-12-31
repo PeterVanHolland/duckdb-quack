@@ -1,0 +1,131 @@
+# name: test/sql/attach_filter_query.test
+# description: the filter query of read_parquet uses the session of the client connection that runs the statement
+# group: [sql]
+
+require parquet
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+attach ':memory:' as analytics
+
+statement ok quack_db:quack_server_con
+create table analytics.deleted as select 3::BIGINT pos
+
+statement ok quack_db:quack_server_con
+create table analytics.t(i int)
+
+statement ok quack_db:quack_server_con
+create table deleted(pos BIGINT)
+
+statement ok quack_db:quack_server_con
+create table t(i int)
+
+statement ok
+copy (from range(10)) to '{TEST_DIR}/numbers.parquet'
+
+statement ok
+attach {server} as rpc (token 'asdf')
+
+statement ok
+from quack_query_by_name('rpc', 'use analytics')
+
+statement ok
+CALL quack_clear_cache()
+
+query I
+select count(*) from read_parquet([{'filename': '{TEST_DIR}/numbers.parquet', 'filter_query':
+	'select coalesce(lag(pos) over (order by pos) + 1, 0) row_start, pos row_end, null::BIT bits from rpc.deleted
+	union all select max(range) + 4, null, null from range(1)'}])
+----
+9
+
+# also when it begins the transaction on the server
+statement ok
+BEGIN
+
+statement ok
+from read_parquet([{'filename': '{TEST_DIR}/numbers.parquet', 'filter_query':
+	'select coalesce(lag(pos) over (order by pos) + 1, 0) row_start, pos row_end, null::BIT bits
+	from quack_query_by_name(''rpc'', ''from deleted'', use_transaction := true)
+	union all select max(range) + 4, null, null from range(1)'}])
+
+statement ok
+insert into rpc.t values (42)
+
+statement ok
+COMMIT
+
+query II quack_db:quack_server_con
+select (select count(*) from t), (select count(*) from analytics.t)
+----
+0	1
+
+# it leaves the rows of its statement alone when another connection has changed the catalog, also in a transaction
+statement ok quack_db:quack_server_con
+set global quack_server_stream_buffer_bytes = 262144
+
+statement ok quack_db:quack_server_con
+set global quack_target_batch_bytes = 65536
+
+statement ok quack_db:quack_server_con
+create table big as select range::INT i from range(300000)
+
+statement ok quack_db:quack_server_con
+create view late_view as from big where (select sleep_ms(500) is null)
+
+statement ok con1
+CALL quack_clear_cache()
+
+foreach mode autocommit transaction
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+use rpc
+
+onlyif threadid=0
+onlyif mode=transaction
+statement ok
+BEGIN
+
+onlyif threadid=0
+onlyif mode=transaction
+statement ok
+insert into rpc.t values (1)
+
+onlyif threadid=0
+query I
+select count(*) from late_view where i >= (select min(range) from read_parquet([{'filename': '{TEST_DIR}/numbers.parquet', 'filter_query':
+	'select 0::BIGINT row_start, max(range)::BIGINT row_end, null::BIT bits from range(3)'}]))
+----
+300000
+
+onlyif threadid=1
+sleep 250 milliseconds
+
+onlyif threadid=1
+statement ok
+create or replace table rpc.made(i int)
+
+endloop
+
+endloop
+
+# a statement that the server runs for this attachment cannot use it for a filter query either
+statement ok quack_db:client_con
+attach {server} as qk (token 'asdf')
+
+statement error quack_db:client_con
+from quack_query_by_name('qk', $q$select count(*) from read_parquet([{'filename': '{TEST_DIR}/numbers.parquet', 'filter_query':
+	'select 0::BIGINT row_start, null::BIGINT row_end, null::BIT bits from quack_query_by_name(''qk'', ''select 43'')'}])$q$)
+----
+A statement cannot route back through its own connection
+
+query I quack_db:client_con
+from quack_query_by_name('qk', 'select 44')
+----
+44
+
+include test/template/quack_teardown.test_template

@@ -1,0 +1,103 @@
+# name: test/sql/attach_late_cancel.test
+# description: a CANCEL that the server answers late does not interrupt the next statement of the session
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+call enable_logging('Quack', storage = 'memory')
+
+# nothing interrupts the checkpoint that the server runs behind each scan of the table
+statement ok quack_db:quack_server_con
+attach '{TEST_DIR}/slow_checkpoint.db' as slow
+
+statement ok quack_db:quack_server_con
+set global debug_force_checkpoint = true
+
+statement ok quack_db:quack_server_con
+set global debug_checkpoint_sleep_ms = 4500
+
+statement ok quack_db:quack_server_con
+create table numbers as select i, hash(i) as h from range(100000) t(i)
+
+statement ok quack_db:quack_server_con
+create macro add_checkpoint(id, query) as if(contains(query, 'main.numbers'), query || '; checkpoint slow', query)
+
+statement ok quack_db:quack_server_con
+set global quack_target_batch_bytes = 100000
+
+statement ok
+set global quack_fetch_read_ahead = 1
+
+statement ok
+create table one_row as select 1 as j
+
+statement ok con1
+attach {server} as rpc (token 'asdf')
+
+# the next statement of the connection that has left a scan cancels it, and that is the only CANCEL
+query II con1
+select (select j from one_row), h is null from (select h from rpc.numbers limit 1)
+----
+1	false
+
+statement ok con1
+from quack_query_by_name('rpc', 'select 42')
+
+statement ok con2
+from quack_query_by_name('rpc', 'select 42')
+
+query I quack_db:quack_server_con
+select count(*) from duckdb_logs_parsed('Quack') where message_type = 'CANCEL_REQUEST'
+----
+1
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'add_checkpoint'
+
+query II
+select (select j from one_row), w from (select h, case when i = 0 then sleep_ms(300) is null end as w from rpc.numbers limit 1)
+----
+1	true
+
+# the next request of another connection cancels the scan, it does not wait for the end of the checkpoint
+query I con2
+from quack_query_by_name('rpc', 'select 42')
+----
+42
+
+statement ok
+from quack_query_by_name('rpc', 'select sleep_ms(1000)')
+
+# a request does not send a CANCEL that a statement of its own connection sends already
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+query II
+select (select j from one_row), w from (select h, case when i = 0 then sleep_ms(300) is null end as w from rpc.numbers limit 1)
+----
+1	true
+
+onlyif threadid=1
+sleep 2 seconds
+
+statement ok
+from quack_query_by_name('rpc', 'select 42')
+
+endloop
+
+query I quack_db:quack_server_con
+select count(*) from duckdb_logs_parsed('Quack') where message_type = 'CANCEL_REQUEST'
+----
+4
+
+statement ok con1
+detach rpc
+
+statement ok quack_db:quack_server_con
+reset global debug_checkpoint_sleep_ms
+
+statement ok quack_db:quack_server_con
+reset global debug_force_checkpoint
+
+include test/template/quack_teardown.test_template

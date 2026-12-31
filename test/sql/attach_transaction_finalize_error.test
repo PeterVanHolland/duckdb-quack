@@ -4,8 +4,34 @@
 
 include test/template/quack_setup.test_template
 
+statement ok quack_db:quack_server_con
+create table u as select 43 i
+
+statement ok
+create table one_row as select 44 i
+
 statement ok
 attach {server} as rpc (token 'asdf')
+
+# a client that can only read goes on after a write that the server refuses
+statement ok quack_db:quack_server_con
+create macro refuse_transactions(id, query) as query not in ('BEGIN TRANSACTION', 'ROLLBACK')
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_transactions'
+
+statement error
+insert into rpc.u values (46)
+----
+Authorization failed
+
+query I
+select u.i from rpc.u, one_row
+----
+43
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
 
 statement ok
 SET disabled_optimizers = 'remote_pushdown'
@@ -24,7 +50,7 @@ drop table rpc.t
 statement ok
 create table rpc.ghost(i INT)
 
-# Publish the uncommitted catalog before forcing finalization to fail.
+# Load the catalog of the transaction before forcing finalization to fail.
 query II
 select count(*) filter (where table_name = 't'), count(*) filter (where table_name = 'ghost')
 from duckdb_tables() where database_name = 'rpc'
@@ -69,6 +95,64 @@ statement ok
 drop table rpc.recovered
 
 endloop
+
+# The failed COMMIT does not take the settings of the session away.
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+statement ok
+BEGIN
+
+statement ok
+create table rpc.ghost(i INT)
+
+statement ok
+from quack_query_by_name('rpc', 'ROLLBACK', use_transaction = false)
+
+statement error
+COMMIT
+----
+no transaction is active
+
+query I
+from quack_query_by_name('rpc', 'select getvariable(''kept'')')
+----
+5
+
+# A COMMIT that the server refuses leaves no transaction open in that session.
+statement ok quack_db:quack_server_con
+create sequence commits
+
+statement ok quack_db:quack_server_con
+create macro refuse_first_commit(id, query) as if(query = 'COMMIT', nextval('commits') > 1, true)
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_first_commit'
+
+statement ok
+BEGIN
+
+statement ok
+insert into rpc.t select i from one_row
+
+statement error
+COMMIT
+----
+Authorization failed
+
+statement ok
+insert into rpc.t select i + 1 from one_row
+
+query I quack_db:quack_server_con
+from t order by i
+----
+42
+45
+
+query I
+from quack_query_by_name('rpc', 'select getvariable(''kept'')')
+----
+5
 
 statement ok
 RESET disabled_optimizers

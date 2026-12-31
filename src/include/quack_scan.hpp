@@ -33,16 +33,27 @@ struct QuackScanBindData : FunctionData {
 	optional_ptr<TableCatalogEntry> table_entry;
 	bool needs_more_fetch = true;
 	hugeint_t query_uuid;
-	atomic<bool> completed;
+	atomic<bool> completed {false};
+	//! Counts the changes of the catalog, set when the server can change it behind the first rows of the query
+	shared_ptr<atomic<idx_t>> catalog_version;
+
+	//! The server does not run the query any more
+	void SetCompleted() {
+		if (!completed.exchange(true) && catalog_version) {
+			++*catalog_version;
+		}
+	}
 
 	~QuackScanBindData() override {
 		if (!completed && query_uuid != hugeint_t {0, 0}) {
-			try {
+			if (table_entry) {
+				// the end of a LIMIT must not wait for the server
+				client_connection->LeaveQuery(query_uuid);
+			} else {
 				client_connection->CancelQuery(query_uuid);
-			} catch (...) {
-				// server may already be gone
 			}
 		}
+		SetCompleted();
 	}
 };
 

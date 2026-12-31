@@ -1,0 +1,200 @@
+# name: test/sql/attach_catalog_current.test
+# description: a lookup never goes on with a catalog that lacks an earlier change, also beside the rows of a query
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+set global quack_target_batch_bytes = 65536
+
+statement ok quack_db:quack_server_con
+create table big as select range::INT i from range(300000)
+
+statement ok
+set global quack_fetch_read_ahead = 1
+
+statement ok
+attach {server} as rpc (token 'asdf', heartbeat_timeout 3600)
+
+statement ok
+create table one as select 1 o
+
+# rows that an earlier statement has left do not hide a change of the transaction itself or of another connection
+foreach changed inside before
+
+statement ok con1
+create or replace table rpc.replaced as select 1 a, 100 b
+
+query II con1
+select a, b from rpc.replaced, one
+----
+1	100
+
+onlyif changed=before
+statement ok con2
+create or replace table rpc.replaced as select 100 b, 1 a
+
+statement ok con1
+begin
+
+onlyif changed=inside
+statement ok con1
+create or replace table rpc.replaced as select 100 b, 1 a
+
+statement ok con1
+prepare waiting as from quack_query_by_name('rpc', 'from big', use_transaction := true)
+
+# the server runs the query to its end and keeps the rows
+sleep 300 milliseconds
+
+statement ok con1
+insert into rpc.replaced (a, b) select 2, 200 from one
+
+query II con1
+select a, b from rpc.replaced, one order by all
+----
+1	100
+2	200
+
+statement ok con1
+commit
+
+statement ok con1
+deallocate waiting
+
+endloop
+
+# from here on it goes on with a query when it has sent the first rows
+statement ok quack_db:quack_server_con
+set global quack_server_stream_buffer_bytes = 262144
+
+# a list behind the text of the same statement ends the rows of the text when it lacks a table that was there before
+statement ok con1
+create table rpc.made as select 42 i
+
+statement error con1
+select count(*), (select count(*) from duckdb_tables() where table_name = 'made') from quack_query_by_name('rpc', 'begin; from big')
+----
+<REGEX>:.*(superseded by a new query|Result has been closed).*
+
+statement ok con1
+from quack_query_by_name('rpc', 'rollback')
+
+statement ok con1
+begin
+
+statement ok con1
+create table rpc.made_inside as select 42 i
+
+statement error con1
+select count(*), (select count(*) from duckdb_tables() where table_name = 'made_inside') from quack_query_by_name('rpc', 'from big', use_transaction := true)
+----
+<REGEX>:.*(superseded by a new query|Result has been closed).*
+
+statement ok con1
+rollback
+
+# so does a change by the text itself in a transaction or in a session with settings, no other one is sure to show it
+statement ok con1
+begin
+
+statement ok con1
+create table rpc.made_first(i INT)
+
+query I con1
+select count(*) from duckdb_tables() where table_name = 'later'
+----
+0
+
+statement error con1
+select count(*), (select count(*) from duckdb_tables() where table_name = 'later')
+from quack_query_by_name('rpc', 'create table later(i INT); from big', refresh_catalog := true, use_transaction := true)
+----
+<REGEX>:.*(superseded by a new query|Result has been closed).*
+
+statement ok con1
+rollback
+
+statement ok quack_db:quack_server_con
+attach ':memory:' as analytics
+
+foreach database memory analytics
+
+statement ok quack_db:quack_server_con
+create table {database}.numbers as from big
+
+endloop
+
+statement ok con4
+from quack_query_by_name('rpc', 'use analytics', refresh_catalog := true)
+
+query I con4
+select count(*) from duckdb_tables() where table_name = 'later'
+----
+0
+
+statement error con4
+select count(*), (select count(*) from duckdb_tables() where table_name = 'later')
+from quack_query_by_name('rpc', 'create table later(i INT); from numbers', refresh_catalog := true)
+----
+<REGEX>:.*(superseded by a new query|Result has been closed).*
+
+query I con4
+select count(*) from duckdb_tables() where table_name = 'later'
+----
+1
+
+# a load of the catalog takes 300 milliseconds from here on
+statement ok quack_db:quack_server_con
+create macro slow_load(id, query) as if(contains(query, 'schema_tree'), sleep_ms(300) is null, true)
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'slow_load'
+
+# all lists of a statement wait for the load
+statement ok con2
+from quack_query_by_name('rpc', 'create table listed(i INT); create view listed_view as from listed', refresh_catalog := true)
+
+query II con5
+select (select count(*) from duckdb_tables() where table_name = 'listed'), (select count(*) from duckdb_views() where view_name = 'listed_view')
+----
+1	1
+
+# every answer takes up to 50 milliseconds, so the rows of a table arrive during a load
+statement ok
+set global quack_debug_fetch_delay_ms = 50
+
+# another connection makes a table before the scan of this statement, and the list of the schemas comes first. The other
+# database of the server is a schema there
+foreach session clean memory analytics
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+skipif session=clean
+statement ok
+from quack_query_by_name('rpc', 'use {session}', refresh_catalog := true)
+
+onlyif threadid=0
+query I
+with a as materialized (select sleep_ms(500) is null s from one), b as materialized (select sleep_ms(600) is null s from one)
+select sum(n) from (
+	select count(i + o) n from rpc.numbers, one where (select s from b)
+	union all
+	select count(*) from duckdb_schemas() where database_name = 'rpc' and schema_name = if('{session}' = 'analytics', 'memory', 'analytics') and (select s from a)
+)
+----
+300001
+
+onlyif threadid=1
+sleep 250 milliseconds
+
+onlyif threadid=1
+statement ok
+create table rpc.made_beside_{session}(i INT)
+
+endloop
+
+endloop
+
+include test/template/quack_teardown.test_template

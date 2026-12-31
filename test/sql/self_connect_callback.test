@@ -1,0 +1,230 @@
+# name: test/sql/self_connect_callback.test
+# description: the authentication function of a server reads over an attachment to that server
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+create table tokens as select 'asdf' as token
+
+statement ok quack_db:client_con
+attach {server} as qk (token 'asdf')
+
+statement ok quack_db:client_con
+create macro check_token(id, client_token, expected) as (select count(*) > 0 from qk.tokens where token = client_token)
+
+# the only session of the attachment has a setting
+statement ok quack_db:client_con
+from quack_query_by_name('qk', 'set variable kept = 5')
+
+statement ok quack_db:quack_server_con
+CALL enable_logging('Quack', storage = 'memory')
+
+statement ok quack_db:client_con
+set global quack_authentication_function = 'check_token'
+
+query I
+from quack_query({server}, 'select 42', token = 'asdf')
+----
+42
+
+statement error
+from quack_query({server}, 'select 43', token = 'wrong')
+----
+Authentication failed
+
+# the function did not need a login of its own
+query I quack_db:quack_server_con
+select count(*) from duckdb_logs_parsed('Quack') where message_type = 'CONNECTION_REQUEST' and quack_connection_id is null and client_address is not null
+----
+2
+
+statement ok quack_db:quack_server_con
+CALL disable_logging()
+
+# the only session is in a transaction
+statement ok quack_db:client_con
+reset global quack_authentication_function
+
+statement ok quack_db:client_con
+detach qk
+
+statement ok quack_db:client_con
+attach {server} as qk (token 'asdf')
+
+statement ok quack_db:client_con
+begin
+
+statement ok quack_db:client_con
+insert into qk.tokens values ('jkl')
+
+statement ok quack_db:client_con
+set global quack_authentication_function = 'check_token'
+
+query I
+from quack_query({server}, 'select 44', token = 'asdf')
+----
+44
+
+statement ok quack_db:client_con
+commit
+
+query I quack_db:quack_server_con
+select count(*) from tokens
+----
+2
+
+# many calls at the same time do not end the statements of each other
+statement ok quack_db:client_con
+reset global quack_authentication_function
+
+statement ok quack_db:client_con
+detach qk
+
+statement ok quack_db:client_con
+attach {server} as qk (token 'asdf')
+
+statement ok quack_db:client_con
+set global quack_authentication_function = 'check_token'
+
+concurrentloop threadid 0 12
+
+loop i 0 5
+
+query I
+from quack_query({server}, 'select 45', token = 'asdf')
+----
+45
+
+endloop
+
+endloop
+
+# the only session runs the statement that waits for the function
+statement ok quack_db:client_con
+reset global quack_authentication_function
+
+statement ok quack_db:client_con
+detach qk
+
+statement ok quack_db:client_con
+attach {server} as qk (token 'asdf')
+
+statement ok quack_db:client_con
+attach {server} as other (token 'asdf')
+
+statement ok quack_db:client_con
+set global quack_authentication_function = 'check_token'
+
+query I quack_db:client_con
+from quack_query_by_name('qk', 'from quack_query_by_name(''other'', ''from quack_query_by_name(''''qk'''', ''''select 46'''')'')')
+----
+46
+
+query I quack_db:client_con
+from quack_query_by_name('qk', 'select 47')
+----
+47
+
+# the function reads a view of the server that reads over the other database
+statement ok quack_db:client_con
+create view token_view as from other.tokens
+
+statement ok quack_db:client_con
+CALL quack_clear_cache()
+
+statement ok quack_db:client_con
+create or replace macro check_token(id, client_token, expected) as (select count(*) > 0 from qk.token_view where token = client_token)
+
+statement ok quack_db:client_con
+create table one_row as select 1 j
+
+loop i 0 2
+
+query I
+from quack_query({server}, 'select 48', token = 'asdf')
+----
+48
+
+# the next lookup loads the catalog, and its connection needs a session
+statement ok quack_db:client_con
+create table other.added_{i} as select 49 i
+
+query I quack_db:new_con_{i}
+select i from other.added_{i}, one_row
+----
+49
+
+endloop
+
+# the connection that used the only session has ended, with a setting or a failed transaction
+loop i 0 2
+
+statement ok quack_db:client_con
+reset global quack_authentication_function
+
+statement ok
+attach {server} as setup (token 'asdf')
+
+statement ok
+from quack_query_by_name('setup', $q$attach {server} as qk_{i} (token 'asdf')$q$)
+
+statement ok
+from quack_query_by_name('setup', $q$create or replace macro check_token(id, client_token, expected) as (select count(*) > 0 from qk_{i}.tokens where token = client_token)$q$)
+
+onlyif i=0
+statement ok
+from quack_query_by_name('setup', $q$from quack_query_by_name('qk_{i}', 'set variable kept = 5')$q$)
+
+onlyif i=1
+statement error
+from quack_query_by_name('setup', $q$from quack_query_by_name('qk_{i}', 'begin; from missing; commit')$q$)
+----
+Table with name missing does not exist
+
+statement ok
+detach setup
+
+statement ok quack_db:client_con
+set global quack_authentication_function = 'check_token'
+
+query I
+from quack_query({server}, 'select 50', token = 'asdf')
+----
+50
+
+endloop
+
+# the function cannot run on a server that has lost all sessions
+statement ok quack_db:client_con
+reset global quack_authentication_function
+
+statement ok quack_db:quack_server_con
+set global quack_server_keep_alive_timeout = 1
+
+statement ok quack_db:quack_server_con
+call quack_stop({server})
+
+statement ok quack_db:quack_server_con
+call quack_serve({server}, token = 'asdf')
+
+statement ok quack_db:client_con
+attach or replace {server} as qk_1 (token 'asdf')
+
+statement ok quack_db:quack_server_con
+call quack_stop({server})
+
+sleep 2 seconds
+
+statement ok quack_db:quack_server_con
+call quack_serve({server}, token = 'asdf')
+
+statement ok quack_db:client_con
+set global quack_authentication_function = 'check_token'
+
+statement error
+from quack_query({server}, 'select 51', token = 'asdf')
+----
+Invalid connection id
+
+include test/template/quack_teardown.test_template
