@@ -1,0 +1,537 @@
+# name: test/sql/attach_shared_transaction.test
+# description: the client connections of a shared transaction use the session of the one that began it
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+attach ':memory:' as analytics
+
+statement ok quack_db:quack_server_con
+create table analytics.t as select 20 i
+
+statement ok quack_db:quack_server_con
+create table query(temp int)
+
+statement ok quack_db:quack_server_con
+create table order_rejects(i int)
+
+statement ok
+attach {server} as rpc (token 'asdf')
+
+statement ok
+create table rpc.t as select 4 i
+
+statement ok
+create table rpc.pair as select 1 a, 100 b
+
+statement ok
+create table rpc.replaced as select 1 a, 100 b
+
+statement ok
+create table numbers as select 30 i
+
+# this is no setting, but the session has a catalog of its own from now on
+statement ok con3
+from quack_query_by_name('rpc', 'checkpoint')
+
+statement ok con3
+BEGIN
+
+statement ok con3
+insert into rpc.t values (5)
+
+statement ok con3
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con3:txid>
+
+statement ok con2
+JOIN TRANSACTION '{txid}'
+
+statement ok con2
+insert into rpc.t values (6)
+
+query I con3
+select i from rpc.t order by i
+----
+4
+5
+6
+
+# each statement of a connection that has joined finds the changes that came before it
+statement ok con2
+create or replace table rpc.replaced as select i * 10 b, i a from numbers
+
+statement ok con2
+insert into rpc.replaced (a, b) select i + 1, 310 from numbers
+
+query II con2
+select a, b from rpc.replaced, numbers order by a
+----
+30	300
+31	310
+
+statement ok con3
+create or replace table rpc.replaced as select i * 10 a, i b from numbers
+
+query II con2
+select a, b from rpc.replaced, numbers
+----
+300	30
+
+# the transaction goes on without the connection that began it
+statement ok con3
+COMMIT
+
+statement ok
+create or replace table rpc.pair as select 100 b, 1 a
+
+query II con3
+select a, b from rpc.pair, numbers
+----
+1	100
+
+query I con3
+select t.i from rpc.t, numbers
+----
+4
+
+statement ok con3
+insert into rpc.t values (7)
+
+query I con2
+select i from rpc.t order by i
+----
+4
+5
+6
+
+statement ok con2
+ROLLBACK
+
+query I
+select i from rpc.t order by i
+----
+4
+7
+
+# a transaction that has not read the database of the server so far sees the changes of the others there
+statement ok con3
+BEGIN
+
+statement ok con3
+from quack_query_by_name('rpc', 'select 42', use_transaction := true)
+
+statement ok con3
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con3:txid>
+
+statement ok con2
+JOIN TRANSACTION '{txid}'
+
+statement ok con2
+from quack_query_by_name('rpc', 'select 42', use_transaction := true)
+
+statement ok
+create or replace table rpc.replaced as select 100 b, 1 a
+
+query II con2
+select a, b from rpc.replaced, numbers
+----
+1	100
+
+statement ok con2
+COMMIT
+
+statement ok con3
+COMMIT
+
+# and does not take the settings and temporary tables of that connection away
+statement ok con3
+from quack_query_by_name('rpc', 'create temp table kept as select 42 i')
+
+statement ok con3
+BEGIN
+
+statement ok con3
+insert into rpc.t values (8)
+
+statement ok con3
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con3:txid>
+
+statement ok con2
+JOIN TRANSACTION '{txid}'
+
+# its temporary table would hide a table for the others
+statement error con2
+from rpc.t
+----
+Connections that share a transaction use one session
+
+statement ok con3
+COMMIT
+
+statement error con3
+from quack_query_by_name('rpc', 'from kept')
+----
+still runs a shared transaction
+
+# the tables can be listed meanwhile
+statement ok con1
+create table rpc.meanwhile as select 9 i
+
+query I con3
+select string_agg(distinct table_name order by table_name) from duckdb_tables() where table_name in ('meanwhile', 'numbers', 't')
+----
+meanwhile,numbers,t
+
+statement ok con2
+ROLLBACK
+
+query I con3
+from quack_query_by_name('rpc', 'from kept')
+----
+42
+
+query I con3
+from rpc.meanwhile
+----
+9
+
+# another client connection does not get the session of a transaction that is still shared
+statement ok
+BEGIN
+
+statement ok
+insert into rpc.t values (8)
+
+statement ok
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:txid>
+
+statement ok con2
+JOIN TRANSACTION '{txid}'
+
+reconnect
+
+query I
+select count(*) from rpc.t where i = 8
+----
+0
+
+query I con2
+select count(*) from rpc.t where i = 8
+----
+1
+
+statement error con2
+COMMIT
+----
+rolled it back
+
+query I con2
+select count(*) from rpc.t where i = 8
+----
+0
+
+# also when the server has ended it before the client
+statement ok
+BEGIN
+
+statement ok
+insert into rpc.t values (8)
+
+statement ok
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:txid>
+
+statement ok con2
+JOIN TRANSACTION '{txid}'
+
+statement ok
+from quack_query_by_name('rpc', 'commit')
+
+reconnect
+
+# this loads the catalog, so the first request of the new connection is its BEGIN
+statement ok con1
+from rpc.t
+
+statement ok
+BEGIN
+
+statement ok
+insert into rpc.t values (9)
+
+statement ok con2
+insert into rpc.t values (8)
+
+statement maybe con2
+ROLLBACK
+----
+no transaction is active
+
+statement ok
+ROLLBACK
+
+query I con2
+select i from rpc.t where i in (8, 9)
+----
+8
+8
+
+# nothing is stored when the server refuses the COMMIT
+statement ok quack_db:quack_server_con
+create macro refuse_commit(id, query) as query <> 'COMMIT'
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_commit'
+
+statement ok con4
+BEGIN
+
+statement ok con4
+insert into rpc.t values (10)
+
+statement ok con4
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con4:txid>
+
+statement ok con2
+JOIN TRANSACTION '{txid}'
+
+statement ok con2
+insert into rpc.t values (10)
+
+statement ok con4
+COMMIT
+
+statement error con2
+COMMIT
+----
+Authorization failed
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+query I con2
+select count(*) from rpc.t where i = 10
+----
+0
+
+query I con4
+select count(*) from rpc.t where i = 10
+----
+0
+
+# a BEGIN that the server refuses begins nothing for the other statements that wait for it
+statement ok quack_db:quack_server_con
+create sequence begins
+
+statement ok quack_db:quack_server_con
+create macro refuse_first(id, query) as case when query = 'BEGIN TRANSACTION' then (sleep_ms(500) is null or true) and nextval('begins') > 1 else true end
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_first'
+
+statement ok con4
+BEGIN
+
+statement ok con4
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con4:txid>
+
+concurrentloop threadid 0 2
+
+statement ok
+JOIN TRANSACTION '{txid}'
+
+onlyif threadid=1
+sleep 250 milliseconds
+
+statement error
+insert into rpc.t values (11)
+----
+<REGEX>:.*(Authorization failed|Current transaction is aborted).*
+
+statement ok
+ROLLBACK
+
+endloop
+
+statement maybe con4
+ROLLBACK
+----
+rolled it back
+
+query I con4
+select count(*) from rpc.t where i > 10
+----
+0
+
+# they wait until it has begun on the server, and one of them can end the statement of another one then
+statement ok con4
+BEGIN
+
+statement ok con4
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con4:txid>
+
+concurrentloop threadid 0 2
+
+statement ok
+JOIN TRANSACTION '{txid}'
+
+onlyif threadid=1
+sleep 250 milliseconds
+
+statement maybe
+insert into rpc.t values (12)
+----
+<REGEX>:.*(superseded|aborted|query failed).*
+
+statement ok
+ROLLBACK
+
+endloop
+
+statement maybe con4
+ROLLBACK
+----
+rolled it back
+
+query I con4
+select count(*) from rpc.t where i > 10
+----
+0
+
+# a transaction that one of the connections has begun by hand in its own session goes on there
+statement ok
+SET GLOBAL default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'
+
+statement ok con5
+from quack_query_by_name('rpc', 'begin; insert into t values (13)')
+
+statement ok con5
+BEGIN
+
+statement ok con5
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con5:txid>
+
+statement ok con4
+JOIN TRANSACTION '{txid}'
+
+statement ok con4
+insert into rpc.t values (14)
+
+statement ok con5
+insert into rpc.t values (15)
+
+statement ok con5
+COMMIT
+
+statement ok con4
+COMMIT
+
+statement ok con5
+from quack_query_by_name('rpc', 'commit')
+
+# the one session has the settings of one connection, so nobody else can bring any or leave one there
+statement ok con2
+BEGIN
+
+statement ok con2
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con2:txid>
+
+statement ok con4
+JOIN TRANSACTION '{txid}'
+
+statement ok con4
+insert into rpc.t values (16)
+
+statement ok con2
+set variable queries = ['set variable kept = 5', 'begin', 'prepare answer as select 42', 'connect analytics', 'disconnect', 'pragma enable_profiling', 'use analytics', '$kept := 5', 'from disable_profiling()', 'create or replace temp table kept as select 42 i', 'set variable kept = 5; reset threads', 'set variable kept = 5; select abs(1)', 'set variable kept = 5; set global default_order = ''asc''', 'set variable kept = 5; create table other(temp int)']
+
+loop i 1 15
+
+statement error con2
+from quack_query_by_name('rpc', getvariable('queries')[{i}])
+----
+Connections that share a transaction use one session
+
+endloop
+
+# the server has not run these statements, and an ordinary name that looks like a setting is fine
+statement ok con2
+from quack_query_by_name('rpc', 'insert into query(temp) values (17); insert into order_rejects from query; create table other(temp int); reset global default_order; set global default_order = ''asc''')
+
+statement ok con2
+COMMIT
+
+statement ok con4
+COMMIT
+
+query I con2
+select i from rpc.t where i > 10 union all from rpc.order_rejects order by i
+----
+13
+14
+15
+16
+17
+
+# a connection with settings in its own session cannot use the one of the others
+statement ok con6
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+statement ok con2
+BEGIN
+
+statement ok con2
+insert into rpc.t values (18)
+
+statement ok con2
+SET VARIABLE txid = share_transaction()
+
+set variable txid <variable:con2:txid>
+
+statement ok con6
+JOIN TRANSACTION '{txid}'
+
+statement error con6
+from rpc.t
+----
+Connections that share a transaction use one session
+
+statement ok con6
+ROLLBACK
+
+query I con6
+from quack_query_by_name('rpc', 'select getvariable(''kept'')')
+----
+5
+
+statement maybe con2
+ROLLBACK
+----
+rolled it back
+
+query I con6
+select count(*) from rpc.t where i = 18
+----
+0
+
+include test/template/quack_teardown.test_template

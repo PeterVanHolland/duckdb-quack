@@ -1,6 +1,7 @@
 #include "storage/quack_catalog.hpp"
 #include "storage/quack_schema.hpp"
 #include "storage/quack_table.hpp"
+#include "quack_message.hpp"
 #include "quack_scan.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -112,7 +113,7 @@ FROM duckdb_views()
 TableFunction QuackTableCatalogEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data_p) {
 	auto &quack_catalog = catalog.Cast<QuackCatalog>();
 	auto bind_data = make_uniq<QuackScanBindData>();
-	bind_data->client_connection = quack_catalog.GetClientConnection();
+	bind_data->client_connection = quack_catalog.GetClientConnection(context);
 	// the scan runs on the server: refer to the table the way the server sees it
 	bind_data->qualified_table_name = schema.Cast<QuackSchemaCatalogEntry>().GetRemoteName(name);
 	for (auto &col : GetColumns().Physical()) {
@@ -122,6 +123,59 @@ TableFunction QuackTableCatalogEntry::GetScanFunction(ClientContext &context, un
 	bind_data->table_entry = this;
 	bind_data_p = std::move(bind_data);
 	return QuackScanFunction::GetFunction();
+}
+
+unique_ptr<PrepareResponseMessage> QuackTableCatalogEntry::SelectColumns(ClientContext &context,
+                                                                         QuackLeasedClient &client,
+                                                                         unique_ptr<PrepareRequestMessage> message,
+                                                                         const vector<ColumnIndex> &column_ids) const {
+	auto &quack_catalog = catalog.Cast<QuackCatalog>();
+	string reason;
+	try {
+		auto response = client.Request<PrepareResponseMessage>(context, std::move(message));
+		if (HasColumns(*response, column_ids)) {
+			return response;
+		}
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::CATALOG) {
+			// the table is gone
+			quack_catalog.Invalidate();
+		}
+		if (error.Type() != ExceptionType::BINDER) {
+			throw;
+		}
+		// a column is gone
+		reason = ": " + error.RawMessage();
+	}
+	// the next statement loads the catalog again
+	quack_catalog.Invalidate();
+	throw CatalogException("Table \"%s\" has changed on the server since this statement was planned, run the statement "
+	                       "again%s",
+	                       name.GetIdentifierName(), reason);
+}
+
+bool QuackTableCatalogEntry::HasColumns(const PrepareResponseMessage &response,
+                                        const vector<ColumnIndex> &column_ids) const {
+	auto &names = response.Names();
+	auto &types = response.Types();
+	auto column_count = column_ids.empty() ? columns.LogicalColumnCount() : column_ids.size();
+	if (names.size() != column_count) {
+		return false;
+	}
+	for (idx_t i = 0; i < column_count; i++) {
+		if (!column_ids.empty() && column_ids[i].IsVirtualColumn()) {
+			continue;
+		}
+		auto &column = columns.GetColumn(LogicalIndex(column_ids.empty() ? i : column_ids[i].GetPrimaryIndex()));
+		// the catalog does not show the collation that the expression of a generated column has
+		auto has_type =
+		    column.Generated() ? column.Type() == types[i] : column.Type().EqualsIncludingCollation(types[i]);
+		if (column.Name() != names[i] || !has_type) {
+			return false;
+		}
+	}
+	return true;
 }
 
 unique_ptr<BaseStatistics> QuackTableCatalogEntry::GetStatistics(ClientContext &context, column_t column_id) {

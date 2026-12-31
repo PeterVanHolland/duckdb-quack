@@ -1,0 +1,76 @@
+# name: test/sql/attach_text_in_transaction.test
+# description: a statement sent as written does not add the attached database to the transaction of its connection
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+create table t(i int primary key)
+
+statement ok
+attach {server} as rpc (token 'asdf')
+
+statement ok
+attach ':memory:' as other
+
+statement ok
+create table other.local_rows(i int)
+
+# the database that is used last commits first, so its failure takes the local rows back
+statement ok
+BEGIN
+
+statement ok
+from quack_query_by_name('rpc', 'select 42')
+
+statement ok
+insert into other.local_rows values (1)
+
+statement ok
+insert into rpc.t values (1)
+
+statement ok quack_db:quack_server_con
+insert into t values (1)
+
+statement error
+COMMIT
+----
+duplicate key
+
+query I
+select count(*) from other.local_rows
+----
+0
+
+# a statement that fails behind CONNECT leaves the local transaction alone
+statement ok
+BEGIN
+
+statement ok
+insert into other.local_rows values (2)
+
+statement ok
+CONNECT rpc
+
+query I
+select 42
+----
+42
+
+statement error
+from missing
+----
+Table with name missing does not exist
+
+statement ok
+DISCONNECT
+
+statement ok
+COMMIT
+
+query I
+from other.local_rows
+----
+2
+
+include test/template/quack_teardown.test_template

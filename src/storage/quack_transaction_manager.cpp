@@ -27,9 +27,6 @@ ErrorData QuackTransactionManager::CommitTransaction(ClientContext &context, Tra
 	} catch (...) {
 		error = ErrorData("Server COMMIT failed");
 	}
-	if (error.HasError()) {
-		quack_catalog.InvalidateIfChangedSince(quack_transaction.StartVersion());
-	}
 	DestroyTransaction(transaction);
 	return error;
 }
@@ -42,7 +39,6 @@ void QuackTransactionManager::RollbackTransaction(ClientContext &context, Transa
 	} catch (...) {
 		failure = std::current_exception();
 	}
-	quack_catalog.InvalidateIfChangedSince(quack_transaction.StartVersion());
 	DestroyTransaction(transaction);
 	if (failure) {
 		std::rethrow_exception(failure);
@@ -57,6 +53,10 @@ void QuackTransactionManager::DestroyTransaction(Transaction &transaction) {
 		D_ASSERT(entry != transactions.end());
 		removed_transaction = std::move(entry->second);
 		transactions.erase(entry);
+	}
+	if (removed_transaction->ChangedCatalog()) {
+		// also after an error, which does not tell whether the server has committed
+		quack_catalog.Invalidate();
 	}
 }
 

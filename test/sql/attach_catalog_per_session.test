@@ -1,0 +1,401 @@
+# name: test/sql/attach_catalog_per_session.test
+# description: a session with another current database or an open transaction loads the catalog for itself
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+attach ':memory:' as analytics
+
+statement ok quack_db:quack_server_con
+create table analytics.t as select 20 b, 2 a
+
+statement ok quack_db:quack_server_con
+create table t as select 1 a, 10 b
+
+statement ok con1
+attach {server} as rpc (token 'asdf', heartbeat_timeout 3600)
+
+statement ok con1
+create table numbers as select 3 a, 30 b
+
+# the session goes on with the catalog that it has seen until something tells that it is outdated
+statement ok con1
+from quack_query_by_name('rpc', 'use analytics')
+
+statement error con1
+select t.a, t.b from rpc.t, numbers
+----
+Table "t" has changed on the server since this statement was planned
+
+query II con1
+select t.a, t.b from rpc.t, numbers
+----
+2	20
+
+query II con2
+select t.a, t.b from rpc.t, numbers
+----
+1	10
+
+statement ok con2
+CALL quack_clear_cache()
+
+statement ok con1
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+query II con1
+select t.a, t.b from rpc.t, numbers
+----
+2	20
+
+query II con2
+select t.a, t.b from rpc.t, numbers
+----
+1	10
+
+statement ok con1
+insert into rpc.t(a, b) select a, b from numbers
+
+query II quack_db:quack_server_con
+select a, b from analytics.t order by a
+----
+2	20
+3	30
+
+# the server begins a transaction for the session in the same database
+statement ok con1
+BEGIN
+
+statement ok con1
+insert into rpc.t(a, b) select a + 1, b + 10 from numbers
+
+query II con1
+select t.a, t.b from rpc.t, numbers order by all
+----
+2	20
+3	30
+4	40
+
+statement ok con1
+create table rpc.added(i int)
+
+query II con1
+select sum(t.a), sum(t.b) from rpc.t, numbers
+----
+9	90
+
+statement ok con1
+ROLLBACK
+
+query II con1
+select count(*), sum(t.b) from rpc.t, numbers
+----
+2	50
+
+query I con1
+select count(*) from duckdb_tables() where table_name = 'added'
+----
+0
+
+# each of them loads the catalog once and does not ask whether its session is still there
+statement ok quack_db:quack_server_con
+CALL enable_logging('Quack', storage = 'memory')
+
+statement ok con2
+create table rpc.shared as select 4 i
+
+loop i 0 3
+
+query I con2
+select t.b from rpc.t, numbers
+----
+10
+
+query I con1
+select count(*) from rpc.t, numbers
+----
+2
+
+endloop
+
+query II quack_db:quack_server_con
+select count(*) filter (contains(query, 'duckdb_views()')), count(*) filter (message_type = 'HEARTBEAT_REQUEST')
+from duckdb_logs_parsed('Quack') where response_type is not null
+----
+2	0
+
+statement ok con1
+CALL quack_clear_cache()
+
+query I quack_db:quack_server_con
+select count(*) from duckdb_logs_parsed('Quack') where contains(query, 'duckdb_views()') and response_type is not null
+----
+4
+
+statement ok quack_db:quack_server_con
+CALL disable_logging()
+
+# a statement ends in the sessions of all databases that it reads
+statement ok con1
+attach {server} as other (token 'asdf', heartbeat_timeout 3600)
+
+statement ok con1
+from quack_query_by_name('other', 'set variable kept = 5')
+
+query I con1
+select count(*) from rpc.t, other.t, numbers
+----
+2
+
+foreach database rpc other
+
+statement ok con2
+create table {database}.made_in_{database} as select 9 i
+
+query I con1
+select count(*) from duckdb_tables() where database_name = '{database}' and table_name = 'made_in_{database}'
+----
+1
+
+endloop
+
+statement ok con1
+detach other
+
+# a transaction that a statement sent as written has begun, the text can be too long for a look at all its words
+statement ok con3
+set variable starts = ['', repeat(' ', 65536), 'select 1' || repeat(' ', 65536) || ';']
+
+foreach start 1 2 3
+
+foreach finish rollback commit
+
+statement ok con3
+from quack_query_by_name('rpc', getvariable('starts')[{start}] || 'begin; create table by_hand as select 5 i')
+
+onlyif finish=commit
+statement ok con3
+CALL quack_clear_cache()
+
+statement ok con2
+create table rpc.meanwhile as select 6 i
+
+query II con3
+select i, a from rpc.by_hand, numbers
+----
+5	3
+
+statement error con3
+select i, a from rpc.meanwhile, numbers
+----
+Table with name meanwhile does not exist
+
+query I con2
+select string_agg(table_name) from duckdb_tables() where database_name = 'rpc' and table_name in ('by_hand', 'meanwhile')
+----
+meanwhile
+
+statement ok con3
+from quack_query_by_name('rpc', getvariable('starts')[{start}] || '{finish}')
+
+# each of them sees the changes of the other one without another reload
+query I con3
+select i from rpc.meanwhile, numbers
+----
+6
+
+query I con2
+select count(*) = ('{finish}' = 'commit')::INT from duckdb_tables() where database_name = 'rpc' and table_name = 'by_hand'
+----
+true
+
+statement ok con2
+drop table rpc.meanwhile
+
+onlyif finish=commit
+statement ok con2
+drop table rpc.by_hand
+
+endloop
+
+endloop
+
+statement ok con2
+create table rpc.by_hand as select 5 i
+
+# EXPLAIN ANALYZE ends a transaction as well
+statement ok con3
+from quack_query_by_name('rpc', 'begin; create table explained as select 7 i')
+
+statement ok con3
+CALL quack_clear_cache()
+
+query I con2
+select count(*) from duckdb_tables() where table_name = 'explained'
+----
+0
+
+statement ok con3
+from quack_query_by_name('rpc', 'explain analyze commit')
+
+query I con2
+select i from rpc.explained, numbers
+----
+7
+
+# a session that has loaded the catalog for itself and joins a transaction sees its tables
+statement ok con5
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+query I con5
+select i from rpc.explained, numbers
+----
+7
+
+statement ok con6
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+query I con6
+select i from rpc.explained, numbers
+----
+7
+
+statement ok quack_db:other
+begin
+
+statement ok quack_db:other
+create table joined as select 8 i
+
+statement ok quack_db:other
+set variable txid = share_transaction()
+
+set variable txid <variable:other:txid>
+
+statement ok con5
+from quack_query_by_name('rpc', 'join transaction ''{txid}''')
+
+statement ok con6
+from quack_query_by_name('rpc', repeat(' ', 65536) || 'join transaction ''{txid}''')
+
+query I con5
+select i from rpc.joined, numbers
+----
+8
+
+query I con6
+select i from rpc.joined, numbers
+----
+8
+
+statement ok quack_db:other
+rollback
+
+statement maybe con5
+from quack_query_by_name('rpc', 'rollback')
+----
+rolled it back
+
+statement maybe con6
+from quack_query_by_name('rpc', 'rollback')
+----
+rolled it back
+
+# the catalog that a session has loaded inside of its transaction does not count behind the end of it
+statement ok con7
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+foreach finish commit rollback
+
+statement ok con7
+from quack_query_by_name('rpc', 'begin; from t')
+
+statement ok con2
+create table rpc.meanwhile as select 6 i
+
+query I con7
+select count(*) from duckdb_tables() where table_name = 'meanwhile'
+----
+0
+
+statement ok con7
+from quack_query_by_name('rpc', '{finish}')
+
+query I con7
+select i from rpc.meanwhile, numbers
+----
+6
+
+statement ok con2
+drop table rpc.meanwhile
+
+endloop
+
+# the end of an aborted transaction reaches the server, although the session cannot load its catalog
+statement ok con3
+from quack_query_by_name('rpc', 'begin')
+
+statement error con3
+from quack_query_by_name('rpc', 'select error(''refused'')')
+----
+refused
+
+statement ok con3
+use rpc
+
+statement ok con2
+CALL quack_clear_cache()
+
+statement ok con3
+from quack_query_by_name('rpc', 'rollback')
+
+query I con3
+select i from by_hand, memory.numbers
+----
+5
+
+statement ok con3
+use memory
+
+# a session shows the columns of its table after a COMMIT and a ROLLBACK that the server has refused
+statement ok quack_db:quack_server_con
+create table ends as select true as are_allowed
+
+statement ok quack_db:quack_server_con
+create macro refuse_end(id, query) as query not in ('COMMIT', 'ROLLBACK') or (select are_allowed from ends)
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_end'
+
+statement ok quack_db:quack_server_con
+create or replace table swapped as select 1 a, 100 b
+
+statement ok con4
+CALL quack_clear_cache()
+
+statement ok con4
+create table one_row as select 1 o
+
+statement ok con4
+BEGIN
+
+statement ok con4
+create or replace table rpc.swapped as select 100 b, 1 a
+
+statement ok quack_db:quack_server_con
+update ends set are_allowed = false
+
+statement error con4
+COMMIT
+----
+Authorization failed
+
+statement ok quack_db:quack_server_con
+update ends set are_allowed = true
+
+query II con4
+select a, b from rpc.swapped, one_row
+----
+1	100
+
+include test/template/quack_teardown.test_template

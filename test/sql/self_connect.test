@@ -60,7 +60,110 @@ from quack_query_by_name('qk', 'select * from qk.t')
 ----
 A statement cannot route back through its own connection
 
+# a server session of another client can use the catalog
+query I
+from quack_query({server}, 'select * from qk.t', token := 'asdf')
+----
+1
+
 query I quack_db:client_con
 from quack_query_by_name('qk', 'select 47')
 ----
 47
+
+# the server session shares the transaction of the client connection that it runs for
+statement ok quack_db:joined_con
+BEGIN
+
+statement ok quack_db:joined_con
+set variable join_statement = format('join transaction ''{}''', share_transaction())
+
+statement ok quack_db:joined_con
+from quack_query_by_name('qk', getvariable('join_statement'))
+
+statement error quack_db:joined_con
+from quack_query_by_name('qk', 'from quack_query_by_name(''qk'', ''select 48'')')
+----
+A statement cannot route back through its own connection
+
+statement ok quack_db:joined_con
+ROLLBACK
+
+# a session that only a shared transaction keeps is still a session of this attachment
+statement ok quack_db:sharing_con
+create view routes_back as from quack_query_by_name('qk', 'select 51')
+
+statement ok quack_db:sharing_con
+BEGIN
+
+statement ok quack_db:sharing_con
+CALL quack_query_by_name('qk', 'select 49', use_transaction := true)
+
+statement ok quack_db:sharing_con
+set variable transaction_id = share_transaction()
+
+set variable transaction_id <variable:sharing_con:transaction_id>
+
+statement ok quack_db:remaining_con
+JOIN TRANSACTION '{transaction_id}'
+
+statement ok quack_db:sharing_con
+COMMIT
+
+query I quack_db:sharing_con
+from quack_query_by_name('qk', 'select 50')
+----
+50
+
+statement error quack_db:remaining_con
+from quack_query_by_name('qk', 'from routes_back')
+----
+A statement cannot route back through its own connection
+
+statement ok quack_db:remaining_con
+ROLLBACK
+
+# a load of the transaction does not wait for the statement of the server session that shares it
+statement ok quack_db:reloading_con
+BEGIN
+
+statement ok quack_db:reloading_con
+from quack_query_by_name('qk', 'select 52', use_transaction := true)
+
+statement ok quack_db:reloading_con
+set variable join_statement = format('rollback; join transaction ''{}''', share_transaction())
+
+statement ok quack_db:reloading_con
+from quack_query_by_name('qk', getvariable('join_statement'))
+
+statement ok quack_db:reloading_con
+call quack_clear_cache()
+
+# two attachments of the server load their catalogs one after the other
+statement ok quack_db:clearing_con
+attach {server} as own
+
+statement ok quack_db:clearing_con
+from quack_query_by_name('qk', 'set variable kept = 5')
+
+statement ok quack_db:clearing_con
+call quack_clear_cache()
+
+statement ok quack_db:clearing_con
+from quack_query_by_name('qk', 'begin; rollback')
+
+loop i 0 2
+
+statement ok quack_db:clearing_con
+call quack_clear_cache()
+
+endloop
+
+statement ok quack_db:clearing_con
+detach own
+
+# the session that the transaction runs in is the last one that takes part, so it ends with the server
+statement ok quack_db:reloading_con
+COMMIT
+
+include test/template/quack_teardown.test_template

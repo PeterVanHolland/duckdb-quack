@@ -1,0 +1,151 @@
+# name: test/sql/attach_session_end.test
+# description: a session that the server could not end at once ends later
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+create table t as select 42 i
+
+# one long statement keeps the only connection of this server
+statement ok quack_db:quack_server_con
+set global quack_server_max_connections = 1
+
+statement ok quack_db:quack_server_con
+set variable busy_server = (select listen_uri from quack_serve('{QUACK_SERVER}:0', token = 'asdf'))
+
+set variable busy_server <variable:quack_server_con:busy_server>
+
+statement ok quack_db:quack_server_con
+CALL enable_logging('Quack', storage = 'memory')
+
+foreach ended_by statement detach
+
+statement ok con1
+attach '{busy_server}' as rpc (token 'asdf', heartbeat_timeout 6)
+
+statement ok con2
+from quack_query_by_name('rpc', 'set threads = 2')
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+from quack_query_by_name('rpc', 'begin; update t set i = i + 1')
+
+onlyif threadid=1
+sleep 300 milliseconds
+
+onlyif threadid=1
+statement ok
+from quack_query_by_name('rpc', 'select sleep_ms(2000)')
+
+onlyif threadid=0
+sleep 800 milliseconds
+
+endloop
+
+onlyif ended_by=statement
+statement ok con1
+from quack_query_by_name('rpc', 'update t set i = 7')
+
+onlyif ended_by=statement
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections() where query like 'begin%'
+----
+0
+
+statement ok con1
+detach rpc
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+0
+
+endloop
+
+query I quack_db:quack_server_con
+from t
+----
+7
+
+# none of them ended twice
+query II quack_db:quack_server_con
+select count(*) = count(distinct quack_connection_id), any_value(error) from duckdb_logs_parsed('Quack') where message_type = 'DISCONNECT_MESSAGE' and client_address is not null
+----
+true	NULL
+
+# an INSERT whose rows did not reach the server does not wait there for them
+statement ok
+create table numbers as select 1 i
+
+statement ok con1
+attach '{busy_server}' as rpc (token 'asdf')
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement error
+insert into rpc.t select i from numbers where sleep_ms(1000) is null
+----
+Failed to send message
+
+onlyif threadid=1
+sleep 500 milliseconds
+
+onlyif threadid=1
+statement ok
+from quack_query_by_name('rpc', 'select sleep_ms(1000)')
+
+onlyif threadid=1
+query I
+select count(*) from quack_query_by_name('rpc', 'from quack_active_connections()') where state = 'active' and query ilike 'insert%'
+----
+0
+
+onlyif threadid=0
+sleep 1 second
+
+endloop
+
+statement ok con1
+detach rpc
+
+# a query without an ATTACH leaves no session, also when it stops early
+statement ok
+SET quack_fetch_read_ahead = 1
+
+query I
+select 42 from quack_query('{busy_server}', 'select i, hash(i) from range(10000000) t(i)', token = 'asdf') limit 1
+----
+42
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+0
+
+# a request without an answer does not take the settings of a session away
+statement ok con1
+attach '{busy_server}' as rpc (token 'asdf', heartbeat_timeout 6)
+
+statement ok con2
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+# a heartbeat beside the long statement needs another socket
+statement ok con1
+from quack_query_by_name('rpc', 'select sleep_ms(3000)')
+
+query I con2
+from quack_query_by_name('rpc', 'select getvariable(''kept'')')
+----
+5
+
+statement ok con1
+detach rpc
+
+statement ok quack_db:quack_server_con
+call quack_stop('{busy_server}')
+
+include test/template/quack_teardown.test_template

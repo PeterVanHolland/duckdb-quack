@@ -29,9 +29,13 @@ onlyif threadid=1
 statement ok
 SELECT sleep_ms(1000);
 
+# only the server can tell which session runs it, because this thread has another one
 onlyif threadid=1
 statement ok
-SET VARIABLE conn_id = quack_connection_id('remote');
+SET VARIABLE conn_id = (
+  FROM quack_query_by_name('remote2',
+    'SELECT connection_id FROM quack_active_connections() WHERE query LIKE ''FROM quack_query(%''')
+);
 
 # The server answers when the statement has stopped. That takes longer than QuackClient::CONTROL_TIMEOUT_SECONDS,
 # and it is not a failure.

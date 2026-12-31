@@ -33,19 +33,19 @@ static bool LeaseTimeoutElapsed(time_point<steady_clock> last_renewed_at, time_p
 	return static_cast<idx_t>(elapsed_seconds) >= timeout_seconds;
 }
 
-QuackConnection::QuackConnection(string connection_id_p, idx_t heartbeat_timeout_seconds_p)
+QuackLogin::QuackLogin(string connection_id_p, idx_t heartbeat_timeout_seconds_p)
     : connection_id(std::move(connection_id_p)), heartbeat_timeout_seconds(heartbeat_timeout_seconds_p),
       lease_last_renewed_at(steady_clock::now()) {
 }
 
-bool QuackConnection::LeaseExpiredLocked(time_point<steady_clock> now) {
+bool QuackLogin::LeaseExpiredLocked(time_point<steady_clock> now) {
 	if (!lease_expired && LeaseTimeoutElapsed(lease_last_renewed_at, now, heartbeat_timeout_seconds)) {
 		lease_expired = true;
 	}
 	return lease_expired;
 }
 
-bool QuackConnection::TryRenewLease() {
+bool QuackLogin::TryRenewLease() {
 	annotated_lock_guard<annotated_mutex> guard(lease_lock);
 	auto now = steady_clock::now();
 	if (LeaseExpiredLocked(now)) {
@@ -53,6 +53,10 @@ bool QuackConnection::TryRenewLease() {
 	}
 	lease_last_renewed_at = now;
 	return true;
+}
+
+QuackConnection::QuackConnection(string connection_id_p, shared_ptr<QuackLogin> login_p)
+    : connection_id(std::move(connection_id_p)), login(std::move(login_p)) {
 }
 
 //! A fetch stream and its producer thread, taken off the connection so an abort can run unlocked.
@@ -236,7 +240,7 @@ bool QuackServer::RenewConnectionLease(const string &connection_id, const shared
 		if (entry == active_connections.end() || entry->second.get() != connection.get()) {
 			return false;
 		}
-		if (connection->TryRenewLease()) {
+		if (connection->login->TryRenewLease()) {
 			return true;
 		}
 		expired_connection = std::move(entry->second);
@@ -381,8 +385,8 @@ shared_ptr<QuackConnection> QuackServer::GetConnection(const string &connection_
 	return nullptr;
 }
 
-string QuackServer::CreateNewConnection(const string &connection_id, const string &client_id_hash,
-                                        idx_t heartbeat_timeout_seconds) {
+string QuackServer::CreateNewConnection(const string &connection_id, shared_ptr<QuackLogin> login,
+                                        const string &client_id_hash) {
 	std::lock_guard<std::mutex> lock(active_connections_mutex);
 
 	D_ASSERT(active_connections.find(connection_id) == active_connections.end());
@@ -391,7 +395,7 @@ string QuackServer::CreateNewConnection(const string &connection_id, const strin
 	if (!db) {
 		throw InternalException("Database was closed");
 	}
-	auto new_connection = make_shared_ptr<QuackConnection>(connection_id, heartbeat_timeout_seconds);
+	auto new_connection = make_shared_ptr<QuackConnection>(connection_id, std::move(login));
 	new_connection->client_id_hash = client_id_hash;
 	new_connection->live_caches = live_caches;
 	new_connection->duckdb_connection = make_uniq<Connection>(*db);
@@ -601,9 +605,9 @@ unique_ptr<QuackMessage> QuackServer::DispatchMessage(DatabaseInstance &db, Memo
 	}
 
 	// if the message requires it, obtain a connection
-	// these are basically all messages aside from connect request
+	// these are basically all messages aside from connect request, which can name one in place of a login
 	shared_ptr<QuackConnection> connection;
-	if (MessageRequiresConnection(header.type)) {
+	if (MessageRequiresConnection(header.type) || !header.connection_id.empty()) {
 		connection = GetConnection(header.connection_id);
 		if (!connection) {
 			return make_uniq<ErrorResponse>("Invalid connection id");
@@ -656,18 +660,22 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			    "heartbeat_timeout out of range - must be between 1 and %llu seconds", MAX_HEARTBEAT_TIMEOUT_SECONDS));
 		}
 		string connection_id = GenerateConnectionId();
-		auto auth = EvaluateAuthQuery(
-		    db, StringUtil::Format("SELECT %s(?, ?, ?)", GetSettingString(db, "quack_authentication_function")),
-		    Value(connection_id), Value(connection_request_message.AuthString()), Value(Token()));
-		if (auth.Denied()) {
-			return auth.Failure("Authentication");
+		auto login = connection_p ? connection_p->login : nullptr;
+		if (!login) {
+			auto auth = EvaluateAuthQuery(
+			    db, StringUtil::Format("SELECT %s(?, ?, ?)", GetSettingString(db, "quack_authentication_function")),
+			    Value(connection_id), Value(connection_request_message.AuthString()), Value(Token()));
+			if (auth.Denied()) {
+				return auth.Failure("Authentication");
+			}
+			login = make_shared_ptr<QuackLogin>(connection_id, heartbeat_timeout_seconds);
 		}
 		string client_id_hash;
 		if (!connection_request_message.ClientId().empty()) {
 			client_id_hash = ComputeClientHash(server_hmac_key, connection_request_message.ClientId());
 		}
-		return make_uniq<ConnectionResponseMessage>(
-		    CreateNewConnection(connection_id, client_id_hash, heartbeat_timeout_seconds), heartbeat_timeout_seconds);
+		return make_uniq<ConnectionResponseMessage>(CreateNewConnection(connection_id, login, client_id_hash),
+		                                            login->heartbeat_timeout_seconds);
 	}
 	case MessageType::DISCONNECT_MESSAGE: {
 		auto &connection = *connection_p;
@@ -683,7 +691,7 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		// TODO do not do this if there is no fun set
 		auto authz = EvaluateAuthQuery(
 		    db, StringUtil::Format("SELECT %s(?, ?)", GetSettingString(db, "quack_authorization_function")),
-		    Value(prepare_request_message.ConnectionId()), Value(prepare_request_message.Query()));
+		    Value(connection.login->connection_id), Value(prepare_request_message.Query()));
 		if (authz.Denied()) {
 			return authz.Failure("Authorization");
 		}
@@ -957,24 +965,26 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		auto &connection = *connection_p;
 		// {0,0} is a wildcard — cancel whatever query is running on this connection
 		bool is_wildcard = cancel_request_message.query_uuid == hugeint_t {0, 0};
-		hugeint_t active_query_uuid;
 		{
 			annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
-			active_query_uuid = connection.statement.query_uuid;
+			auto active_query_uuid = connection.statement.query_uuid;
+			if (!is_wildcard && active_query_uuid != cancel_request_message.query_uuid) {
+				return make_uniq<ErrorResponse>("Attempted to cancel a different query with id '%s' instead of '%s'",
+				                                cancel_request_message.query_uuid, active_query_uuid);
+			}
+			// The interrupt stops the statement that runs now. The next one takes the lock before it starts.
+			connection.duckdb_connection->Interrupt();
 		}
-		if (!is_wildcard && active_query_uuid != cancel_request_message.query_uuid) {
-			return make_uniq<ErrorResponse>("Attempted to cancel a different query with id '%s' instead of '%s'",
-			                                cancel_request_message.query_uuid, active_query_uuid);
+		{
+			// Take the state lock, so the change of state cannot race that statement's handler.
+			std::unique_lock<std::mutex> lock(connection.lock);
+			connection.query_state = QuackQueryState::CANCELLED;
+			connection.ClearResultCache();
 		}
 		// Interrupt() cannot wake a producer parked on the buffer's capacity. The abort's SetError
-		// releases it. A client finds a cancel by the "Interrupt" text.
+		// releases it. A client finds a cancel by the "Interrupt" text. This comes last, because it waits for the
+		// statement, and the client can send the next one meanwhile.
 		AbortStatement(connection, "Interrupted: query was cancelled");
-		connection.duckdb_connection->Interrupt();
-		// The interrupt stops the statement that runs now. Take the state lock, so the change of
-		// state cannot race that statement's handler.
-		std::unique_lock<std::mutex> lock(connection.lock);
-		connection.query_state = QuackQueryState::CANCELLED;
-		connection.ClearResultCache();
 		return make_uniq<SuccessResponse>();
 	}
 	case MessageType::ACKNOWLEDGEMENT: {

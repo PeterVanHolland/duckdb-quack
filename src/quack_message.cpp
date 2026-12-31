@@ -262,11 +262,11 @@ unique_ptr<ErrorResponse> ErrorResponse::FromWire(const string &message, const s
 }
 
 ConnectionRequestMessage::ConnectionRequestMessage(const string &auth_string_p, string client_id_p,
-                                                   idx_t heartbeat_timeout_seconds_p)
-    : QuackMessage(TYPE), auth_string(auth_string_p), client_id(std::move(client_id_p)),
-      client_duckdb_version(DuckDB::LibraryVersion()), client_platform(DuckDB::Platform()),
-      min_supported_quack_version(QUACK_VERSION), max_supported_quack_version(QUACK_VERSION),
-      heartbeat_timeout_seconds(heartbeat_timeout_seconds_p) {
+                                                   idx_t heartbeat_timeout_seconds_p, string known_connection_id_p)
+    : QuackMessage(TYPE, std::move(known_connection_id_p)), auth_string(auth_string_p),
+      client_id(std::move(client_id_p)), client_duckdb_version(DuckDB::LibraryVersion()),
+      client_platform(DuckDB::Platform()), min_supported_quack_version(QUACK_VERSION),
+      max_supported_quack_version(QUACK_VERSION), heartbeat_timeout_seconds(heartbeat_timeout_seconds_p) {
 }
 
 ConnectionResponseMessage::ConnectionResponseMessage(string connection_id_p, idx_t heartbeat_timeout_seconds_p)

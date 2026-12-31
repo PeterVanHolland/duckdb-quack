@@ -1,0 +1,188 @@
+# name: test/sql/attach_connection_per_client.test
+# description: the client connections of an attached database run statements and transactions apart from each other
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok
+attach {server} as rpc (token 'asdf')
+
+statement ok
+create table rpc.t(i INT)
+
+# a transaction holds the statements of its own connection only
+foreach finish COMMIT ROLLBACK
+
+statement ok con1
+BEGIN
+
+statement ok con1
+insert into rpc.t values (1)
+
+query I con2
+select count(*) from rpc.t
+----
+0
+
+statement ok con2
+insert into rpc.t values (2)
+
+statement ok con1
+insert into rpc.t values (3)
+
+query I con1
+select i from rpc.t order by i
+----
+1
+3
+
+statement ok con1
+{finish}
+
+query I quack_db:quack_server_con
+select string_agg(i, ' ' order by i) = if('{finish}' = 'COMMIT', '1 2 3', '2') from t
+----
+true
+
+statement ok quack_db:quack_server_con
+delete from t
+
+endloop
+
+# an open transaction of one connection does not keep others from the latest rows
+statement ok con1
+BEGIN
+
+query I con1
+select count(*) from rpc.t
+----
+0
+
+statement ok con2
+insert into rpc.t values (4)
+
+query I con2
+select i from rpc.t
+----
+4
+
+query I con2
+from quack_query_by_name('rpc', 'select i from t')
+----
+4
+
+query I con1
+select count(*) from rpc.t
+----
+0
+
+statement ok con1
+COMMIT
+
+# a statement goes on while other connections run theirs
+statement ok
+create table rpc.big as select range::INT i from range(1000000)
+
+concurrentloop threadid 0 2
+
+loop n 0 10
+
+onlyif threadid=0
+query II
+select count(*), sum(i) from rpc.big
+----
+1000000	499999500000
+
+onlyif threadid=1
+query I
+select i from rpc.t
+----
+4
+
+endloop
+
+endloop
+
+# a statement reads a table as it is when its name is looked up, whatever the statement has bound before
+statement ok
+create table rpc.replaced as select 1 a, 100 b
+
+statement ok
+create table stored(a INT, b INT)
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+insert into stored select a, b from quack_query({server}, 'select sleep_ms(1000) is null', token := 'asdf'), rpc.replaced
+
+onlyif threadid=1
+sleep 400 milliseconds
+
+onlyif threadid=1
+statement ok
+create or replace table rpc.replaced as select 100 b, 1 a
+
+endloop
+
+query II
+from stored
+----
+1	100
+
+# a change that the statement makes itself counts for its next lookup
+statement ok con1
+use rpc
+
+query I con1
+select count(*) from quack_query_by_name('rpc', 'create table own as select 1 a', refresh_catalog := true), duckdb_tables() where table_name = 'own'
+----
+1
+
+statement ok con1
+from quack_query_by_name('rpc', 'begin; create table own_too as select 1 a', refresh_catalog := true)
+
+statement ok
+from rpc.t
+
+query I con1
+select count(*) from (select count(*) from quack_query_by_name('rpc', 'commit')), duckdb_tables() where table_name = 'own_too'
+----
+1
+
+statement ok con1
+use memory
+
+# a transaction that was begun with a statement sent as written ends when it is in the way of another one
+statement ok con1
+from quack_query_by_name('rpc', 'begin; insert into t values (5)')
+
+statement error con1
+insert into rpc.t values (6)
+----
+cannot start a transaction within a transaction
+
+statement ok con1
+insert into rpc.t values (7)
+
+query I con2
+select i from rpc.t order by i
+----
+4
+7
+
+# a statement cannot read two attached tables, or read one and write another, row by row over one session
+statement ok
+create table numbers as select 4 i
+
+statement error con2
+select count(*) from rpc.t a, numbers, rpc.t b
+----
+not currently supported
+
+statement error con2
+insert into rpc.t select t.i from rpc.t, numbers
+----
+not currently supported
+
+include test/template/quack_teardown.test_template

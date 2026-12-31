@@ -1,0 +1,217 @@
+# name: test/sql/attach_changed_table_insert.test
+# description: an INSERT of local rows stores each value in the column that it is for, also when another client has changed the table
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok
+attach {server} as crm (token 'asdf')
+
+statement ok
+create table signups as select 2 as id, 'bob@example.com' as email
+
+statement ok
+copy signups to '{TEST_DIR}/signups.csv'
+
+# only the columns of the statement have to be the same
+foreach source table transaction copy read_csv
+
+statement ok quack_db:quack_server_con
+create or replace table customers (id integer, phone varchar, "e-mail" varchar)
+
+statement ok
+call quack_clear_cache()
+
+statement ok quack_db:quack_server_con
+alter table customers drop column phone
+
+statement ok quack_db:quack_server_con
+alter table customers add column city varchar
+
+onlyif source=transaction
+statement ok
+begin
+
+onlyif source=copy
+statement ok
+copy crm.customers (id, "e-mail") from '{TEST_DIR}/signups.csv'
+
+onlyif source=read_csv
+statement ok
+insert into crm.customers (id, "e-mail") from read_csv('{TEST_DIR}/signups.csv')
+
+skipif source=copy
+skipif source=read_csv
+statement ok
+insert into crm.customers (id, "e-mail") from signups
+
+onlyif source=transaction
+statement ok
+commit
+
+query III quack_db:quack_server_con
+from customers
+----
+2	bob@example.com	NULL
+
+endloop
+
+statement error
+insert into crm.customers (id, phone) from signups
+----
+<REGEX>:.*Table "customers" has changed on the server since this statement was planned, run the statement again: .*"phone" not found.*
+
+statement error
+insert into crm.customers (id, phone) from signups
+----
+Table "customers" does not have a column with name "phone"
+
+# columns that have changed places
+foreach insert (low,high)/**/select/**/1,9 by/**/name/**/select/**/9/**/as/**/high,1/**/as/**/low select/**/9,1
+
+statement ok quack_db:quack_server_con
+create or replace table ranges (low integer, high integer, width integer as (high - low))
+
+statement ok
+call quack_clear_cache()
+
+statement ok quack_db:quack_server_con
+create or replace table ranges (high integer, low integer, width integer as (high - low))
+
+statement ok
+begin
+
+statement error
+insert into crm.ranges {insert} from signups
+----
+Table "ranges" has changed on the server since this statement was planned, run the statement again
+
+statement ok
+rollback
+
+statement ok
+insert into crm.ranges {insert} from signups
+
+query III quack_db:quack_server_con
+select low, high, width from ranges
+----
+1	9	8
+
+endloop
+
+# a table that has lost or gained its last column
+foreach columns 1/**/low 1/**/low,2/**/high,3/**/top
+
+statement ok quack_db:quack_server_con
+create or replace table ranges (low integer, high integer)
+
+statement ok
+call quack_clear_cache()
+
+statement ok quack_db:quack_server_con
+create or replace table ranges as select {columns}
+
+statement error
+insert into crm.ranges select 1, 9 from signups
+----
+has changed on the server since this statement was planned
+
+endloop
+
+# a generated column can have a collation that the catalog does not show
+statement ok quack_db:quack_server_con
+create table people (name varchar collate nocase, label varchar as (name))
+
+statement ok
+call quack_clear_cache()
+
+statement ok
+insert into crm.people select email from signups
+
+query II
+select people.* from crm.people, signups where label = 'bob@example.com'
+----
+bob@example.com	bob@example.com
+
+# the server fills in the columns that are left out, the client has other objects of these names
+statement ok quack_db:quack_server_con
+create macro net(x) as x - 20
+
+statement ok quack_db:quack_server_con
+create sequence ids start 100
+
+statement ok quack_db:quack_server_con
+create table orders (id integer default nextval('ids'), item varchar, twice integer as (id * 2), price decimal(10,2) default net(100), state varchar default 'new')
+
+statement ok
+create temp macro net(x) as x / 2
+
+statement ok
+create temp sequence ids
+
+statement ok
+copy (select 'tea' item) to '{TEST_DIR}/items.csv'
+
+statement ok
+call quack_clear_cache()
+
+statement ok quack_db:quack_server_con
+alter table orders alter column state set default 'open'
+
+statement ok
+insert into crm.orders (item) select email from signups
+
+statement ok
+insert into crm.orders (item) select email from signups where false
+
+statement ok
+copy crm.orders (item) from '{TEST_DIR}/items.csv'
+
+query I
+select nextval('ids')
+----
+1
+
+# a value is not rounded to the former type
+statement ok quack_db:quack_server_con
+alter table orders alter column price type decimal(10,3)
+
+statement error
+insert into crm.orders (id, item, price) select id, 'cup', 1.505 from signups
+----
+has changed on the server since this statement was planned
+
+statement ok
+insert into crm.orders (id, item, price) select id, 'cup', 1.505 from signups
+
+# without a look at the table for a client that can only insert
+statement ok quack_db:quack_server_con
+create macro only_inserts(id, query) as starts_with(query, 'INSERT')
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'only_inserts'
+
+statement ok
+insert into crm.orders (item) select 'coffee' from signups
+
+query ITITT quack_db:quack_server_con
+from orders order by id
+----
+2	cup	4	1.505	open
+100	bob@example.com	200	80.000	open
+101	tea	202	80.000	open
+102	coffee	204	80.000	open
+
+statement ok
+set disabled_optimizers = 'remote_pushdown'
+
+statement ok
+insert into crm.ranges default values
+
+query III quack_db:quack_server_con
+from ranges order by low
+----
+1	2	3
+NULL	NULL	NULL
+
+include test/template/quack_teardown.test_template

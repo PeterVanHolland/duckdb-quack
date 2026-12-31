@@ -1,0 +1,478 @@
+# name: test/sql/attach_catalog_beside_rows.test
+# description: a load of the catalog leaves the rows of a query that still wait in the session alone
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+# the server goes on with a query when it has sent the first rows
+statement ok quack_db:quack_server_con
+set global quack_server_stream_buffer_bytes = 262144
+
+statement ok quack_db:quack_server_con
+set global quack_target_batch_bytes = 65536
+
+statement ok quack_db:quack_server_con
+create table big as select range::INT i from range(300000)
+
+statement ok quack_db:quack_server_con
+create view late_view as from big where (select sleep_ms(500) is null)
+
+statement ok quack_db:quack_server_con
+create table single as select 0 i
+
+statement ok
+set global quack_fetch_read_ahead = 1
+
+statement ok
+attach {server} as rpc (token 'asdf')
+
+statement ok
+create table one as select 1 o
+
+# a statement looks up a function behind the change of another connection, while the rows of its view wait
+foreach session clean kept transaction
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+use rpc
+
+onlyif threadid=0
+onlyif session=kept
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+onlyif threadid=0
+onlyif session=transaction
+statement ok
+begin
+
+onlyif threadid=0
+onlyif session=transaction
+statement ok
+delete from big where i < 0
+
+# a session with a catalog of its own goes on without the new table
+onlyif threadid=0
+query II
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'made_{session}') = if('{session}' = 'clean', 1, 0)
+from late_view, memory.main.one
+----
+300000	true
+
+onlyif threadid=1
+sleep 250 milliseconds
+
+onlyif threadid=1
+statement ok
+create table rpc.made_{session}(i INT)
+
+endloop
+
+endloop
+
+# a list behind a text leaves its rows alone, and only a clean session finds the table that was made meanwhile
+foreach session clean kept text transaction
+
+statement ok
+from quack_query_by_name('rpc', 'create or replace table made_before(i INT)', refresh_catalog := true)
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+onlyif session=kept
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+onlyif threadid=0
+onlyif session=transaction
+statement ok
+begin
+
+onlyif threadid=0
+onlyif session=transaction
+statement ok
+delete from rpc.big where i < 0
+
+onlyif threadid=0
+query I
+select count(*) from duckdb_tables() where table_name = 'made_behind_{session}'
+----
+0
+
+onlyif threadid=0
+query II
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'made_behind_{session}') = if('{session}' = 'clean', 1, 0)
+from quack_query_by_name('rpc', if('{session}' = 'text', 'set variable kept = 5; from late_view', 'from late_view'), use_transaction := '{session}' = 'transaction')
+----
+300000	true
+
+onlyif threadid=1
+sleep 250 milliseconds
+
+onlyif threadid=1
+statement ok
+create table rpc.made_behind_{session}(i INT)
+
+endloop
+
+endloop
+
+# a text ends a transaction or changes the catalog in front of its rows
+statement ok con1
+use rpc
+
+query I con1
+select count(abs(i)) from quack_query_by_name('rpc', 'from big', refresh_catalog := true)
+----
+300000
+
+query I con1
+select count(abs(i)) from quack_query_by_name('rpc', 'begin; commit; from big')
+----
+300000
+
+# nothing has changed behind these texts, so a list leaves the rows of the next one alone
+statement ok con6
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+query I con6
+select count(*) from duckdb_tables() where table_name = 'big'
+----
+1
+
+foreach text begin commit long
+
+statement ok con6
+from quack_query_by_name('rpc', if('{text}' = 'long', 'select 1' || repeat(' ', 70000) || 'one', '{text}'))
+
+query II con6
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'big') from quack_query_by_name('rpc', 'from big')
+----
+300000	1
+
+endloop
+
+statement ok con8
+from quack_query_by_name('rpc', 'begin')
+
+query I con8
+select count(i) from quack_query_by_name('rpc', 'from big; commit')
+----
+300000
+
+query II con6
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'big') from quack_query_by_name('rpc', 'from big')
+----
+300000	1
+
+# a text changes the catalog behind its rows, and a list comes before that
+query II con1
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'big')
+from quack_query_by_name('rpc', 'from big; create table made_late as select 42 i', refresh_catalog := true)
+----
+300000	1
+
+query I con2
+from rpc.made_late
+----
+42
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+from quack_query_by_name('rpc', 'begin; create table made_later as select 42 i', refresh_catalog := true)
+
+onlyif threadid=0
+query I
+select count(i) from quack_query_by_name('rpc', 'from big where i < 30000; select sleep_ms(1000 + i) from single; commit')
+----
+30000
+
+onlyif threadid=1
+sleep 500 milliseconds
+
+onlyif threadid=1
+query I
+select count(*) from duckdb_tables() where table_name = 'made_later'
+----
+0
+
+endloop
+
+query I con2
+from rpc.made_later
+----
+42
+
+# the same for a statement that stops before the end of its text
+query II con1
+select count(abs(i)), (select sleep_ms(1500) is null)
+from (from quack_query_by_name('rpc', 'from big where i < 30000; select sleep_ms(300 + i) from single; create table made_last as select 42 i', refresh_catalog := true) limit 1)
+----
+1	true
+
+query I con2
+from rpc.made_last
+----
+42
+
+# the first lookup of a statement comes behind its text
+statement ok con1
+create table made(i INT)
+
+query I con2
+select count(*) from quack_query_by_name('rpc', 'from big') where i >= 0 and (select count(*) from duckdb_tables() where table_name = 'made') = 1
+----
+300000
+
+# the rows of an INSERT list the tables
+statement ok con2
+create table rpc.listed as select table_name from duckdb_tables() where table_name = 'big'
+
+query I con2
+from rpc.listed
+----
+big
+
+# a query that has ended leaves its session to the next load, which finds the tables of its current database
+statement ok quack_db:quack_server_con
+attach ':memory:' as analytics
+
+statement ok quack_db:quack_server_con
+create table analytics.numbers as from big
+
+statement ok con4
+from quack_query_by_name('rpc', 'use analytics', refresh_catalog := true)
+
+foreach ending complete early insert
+
+onlyif ending=complete
+query I con4
+select count(*) from rpc.numbers, one where i + o > 0
+----
+300000
+
+onlyif ending=early
+statement ok con4
+select 42 from rpc.numbers, one where i >= o - 42 limit 1
+
+onlyif ending=insert
+statement ok con4
+insert into rpc.numbers select o from one
+
+statement ok con5
+create table rpc.made_{ending}(i INT)
+
+query I con4
+select count(*) from rpc.numbers, one where i + o < 0
+----
+0
+
+endloop
+
+# the only row of this query has arrived when its scan begins, the other database of the server is a schema there
+statement ok quack_db:quack_server_con
+create view analytics.late_row as select 42 i where (select sleep_ms(500) is null)
+
+statement ok con7
+from quack_query_by_name('rpc', 'use analytics', refresh_catalog := true)
+
+query II con7
+select count(waited), (select count(*) from duckdb_schemas() where database_name = 'rpc' and schema_name = 'memory')
+from (select sleep_ms(300 + i) is null waited from quack_query_by_name('rpc', 'from late_row')), memory.main.one
+----
+1	1
+
+# a transaction that a text has begun keeps the tables that it has made
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+from quack_query_by_name('rpc', 'begin; create table mine(i INT)', refresh_catalog := true)
+
+onlyif threadid=0
+query II
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'mine')
+from rpc.late_view, memory.main.one
+----
+300000	1
+
+onlyif threadid=1
+sleep 250 milliseconds
+
+onlyif threadid=1
+statement ok
+create table rpc.made_by_hand(i INT)
+
+endloop
+
+# a statement of a shared transaction goes on with its rows behind a statement of another connection
+statement ok con3
+begin
+
+statement ok con3
+delete from rpc.big where i < 0
+
+statement ok con3
+set variable txid = share_transaction()
+
+set variable txid <variable:con3:txid>
+
+concurrentloop threadid 0 3
+
+skipif threadid=2
+statement ok
+join transaction '{txid}'
+
+onlyif threadid=0
+query II
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'made_beside')
+from rpc.late_view, memory.main.one
+----
+300000	0
+
+onlyif threadid=1
+sleep 100 milliseconds
+
+onlyif threadid=1
+query I
+select count(*) from duckdb_tables() where table_name = 'made_beside'
+----
+0
+
+onlyif threadid=2
+sleep 250 milliseconds
+
+onlyif threadid=2
+statement ok
+create table rpc.made_beside(i INT)
+
+skipif threadid=2
+statement ok
+commit
+
+endloop
+
+statement ok con3
+commit
+
+# the catalog changes again and again while a statement looks up what it needs, and the rows of its view stay
+statement ok quack_db:quack_server_con
+create macro slow_load(id, query) as if(contains(query, 'duckdb_views()'), sleep_ms(200) is null, true)
+
+foreach session kept transaction
+
+statement ok
+create table rpc.made_before_{session}(i INT)
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'slow_load'
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+onlyif session=kept
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+onlyif threadid=0
+onlyif session=transaction
+statement ok
+begin
+
+onlyif threadid=0
+onlyif session=transaction
+statement ok
+delete from rpc.big where i < 0
+
+onlyif threadid=0
+query II
+select count(abs(i)), (select count(*) from duckdb_tables() where table_name = 'made_before_{session}')
+from rpc.late_view, memory.main.one
+----
+300000	1
+
+loop i 0 15
+
+onlyif threadid=1
+sleep 80 milliseconds
+
+onlyif threadid=1
+statement ok
+from quack_query_by_name('rpc', 'create or replace table made_during(i INT)', refresh_catalog := true)
+
+endloop
+
+endloop
+
+statement ok quack_db:quack_server_con
+reset global quack_authorization_function
+
+endloop
+
+# another thread lists the tables behind a change of another connection, while an INSERT waits for its rows
+statement ok
+create table rpc.target(i INT)
+
+foreach statement insert/**/into/**/rpc.target create/**/table/**/rpc.created/**/as
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+begin
+
+onlyif threadid=0
+statement ok
+{statement} with waited as materialized (select sleep_ms(400) is null w from one)
+select n from (select count(*) n from duckdb_tables() where (select w from waited)) lists, one
+
+onlyif threadid=0
+statement ok
+commit
+
+onlyif threadid=1
+sleep 200 milliseconds
+
+onlyif threadid=1
+statement ok
+from quack_query_by_name('rpc', 'create or replace table made_beside(i INT)', refresh_catalog := true)
+
+endloop
+
+endloop
+
+query II
+select count(*), (select count(*) from rpc.created) from rpc.target
+----
+1	1
+
+# a text that can have changed the catalog ends beside a DETACH
+loop i 0 10
+
+statement ok
+attach {server} as ended (token 'asdf')
+
+concurrentloop threadid 0 8
+
+statement ok
+prepare query as select count(i) from quack_query_by_name('ended', 'from big where i < 30000; select 1', refresh_catalog := true)
+
+sleep 100 milliseconds
+
+skipif threadid=7
+statement ok
+deallocate query
+
+onlyif threadid=7
+statement ok
+detach ended
+
+endloop
+
+endloop
+
+include test/template/quack_teardown.test_template

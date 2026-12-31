@@ -1,0 +1,446 @@
+# name: test/sql/attach_connection_reuse.test
+# description: the server connection of an ended client connection serves the next one when its session keeps nothing
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok con1
+attach {server} as rpc (token 'asdf')
+
+statement ok con1
+create table rpc.t as select 42 i
+
+# a client connection that does not use the database has no session
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+1
+
+statement ok
+set variable first_id = quack_connection_id('rpc')
+
+set variable first_id <variable:first_id>
+
+# reads, writes, tables, finished transactions and a statement that fails leave nothing in the session
+loop i 1 29
+
+statement ok
+set variable queries = ['from t', 'insert into t values (1)', 'update t set i = 2 where i = 1', 'delete from t where i = 2', 'create table u(i int); alter table u add column j int; drop table u', 'begin; insert into t values (3); rollback', 'begin; insert into t values (3); delete from t where i = 3; commit', 'from range(1000000) temp', 'merge into t using (select 42 i) s using (i) when matched then update', '/* set; */ (from t)', 'with n as (select 5 i) insert into t from n; delete from t where i = 5', 'start transaction; insert into t values (3); abort', 'begin transaction; insert into t values (3); delete from t where i = 3; end', 'select '';set threads = 2'';', 'create or replace view v as from t; drop view v', 'create or replace table temp_u as select ''temp'' i; drop table temp_u', 'values (42)', 'from missing', 'create table query_log(i int); from query_log; drop table query_log', 'describe t', 'show tables', 'explain select 42', 'explain (analyze, format json) select 42', 'select $a$ $A$; set variable kept = 5; select $A$ $a$', 'begin; explain analyze commit', 'begin; explain analyze (format json) commit', 'comment on table t is ''; begin''', 'explain select 42; begin; commit']
+
+statement maybe
+from quack_query_by_name('rpc', getvariable('queries')[{i}])
+----
+Table with name missing does not exist
+
+statement ok
+BEGIN
+
+query I
+from rpc.t where i = 42
+----
+42
+
+statement ok
+COMMIT
+
+reconnect
+
+query I
+select quack_connection_id('rpc') = '{first_id}'
+----
+true
+
+endloop
+
+# neither does an ended transaction by hand, a query that is only planned, or a long statement on an attached table
+statement ok
+from quack_query_by_name('rpc', 'begin')
+
+statement ok
+from quack_query_by_name('rpc', 'commit')
+
+statement ok
+explain from quack_query_by_name('rpc', 'begin; select 42; commit')
+
+statement ok quack_db:quack_server_con
+create table keys(i int primary key)
+
+# a COMMIT that fails has ended the transaction, one by hand as well
+statement ok
+CALL quack_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+insert into rpc.keys values (2)
+
+statement ok quack_db:quack_server_con
+insert into keys values (2)
+
+statement error
+COMMIT
+----
+PRIMARY KEY or UNIQUE constraint violation
+
+statement ok
+from quack_query_by_name('rpc', 'begin; insert into keys values (1)')
+
+statement ok quack_db:quack_server_con
+insert into keys values (1)
+
+statement error
+from quack_query_by_name('rpc', 'commit')
+----
+PRIMARY KEY or UNIQUE constraint violation
+
+statement ok
+set variable numbers = (select string_agg(range, ', ') from range(20000))
+
+set variable numbers <variable:numbers>
+
+query I
+select count(*) from rpc.t where i in ({numbers})
+----
+1
+
+reconnect
+
+query I
+select quack_connection_id('rpc') = '{first_id}'
+----
+true
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+2
+
+# after anything else the session ends with the client connection
+statement ok quack_db:quack_server_con
+copy (select unnest(['i', '1', 'text'])) to '{TEST_DIR}/numbers.csv' (header false)
+
+loop i 1 31
+
+statement ok
+set variable queries = ['set threads = 2', 'create temp table tt(i int)', 'begin', 'begin; commit; begin', 'pragma enable_profiling', 'begin; from missing; commit', 'from enable_profiling(format := ''no_output'')', 'select setseed(0.5)', 'selct 42', 'select 42' || repeat(' ', 65536) || '; set variable kept = 5', 'select ''' || repeat('x', 65536) || ''', setseed(0.5)', 'select 42; create or replace temporary view v as select 1', 'create temp macro m() as 1', 'from (pivot t on i)', 'from (pivot_wider t on i)', 'from read_csv(''{TEST_DIR}/numbers.csv'', header = true, columns = {''i'': ''int''}, store_rejects = true)', 'begin; select share_transaction(); commit', 'from add_grammar_extension(''missing'')', 'from query(''from enable_'' || ''profiling(format := ''''no_output'''')'')', 'from json_execute_serialized_sql(json_serialize_sql(''select set'' || ''seed(0.5)''))', 'create' || chr(160) || 'temp table kept(i int)', '$insert := 5', 'begin; $commit := 5', 'select $A$ $a$ $A$; set variable kept = 5; select $a$ $A$ $a$', 'select "setseed"(0.5)', 'select `setseed`(0.5)', 'explain analyze (select setseed(0.5))', 'begin; select error(''Invalid connection id'')', 'set variable kept = 5; select error(''Invalid connection id'')', 'from remove_grammar_extension(''missing'')']
+
+statement maybe
+from quack_query_by_name('rpc', getvariable('queries')[{i}])
+----
+<REGEX>:.*(does not exist|syntax error|exists in the json extension|Invalid connection id).*
+
+reconnect
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+1
+
+endloop
+
+# a client connection leaves the sessions of all its databases
+statement ok con1
+attach {server} as second (token 'asdf')
+
+foreach database rpc second
+
+statement ok
+from quack_query_by_name('{database}', 'set threads = 2')
+
+endloop
+
+reconnect
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+2
+
+statement ok con1
+detach second
+
+# the session of another connection's transaction
+statement ok quack_db:other
+BEGIN
+
+statement ok quack_db:other
+set variable txid = share_transaction()
+
+set variable txid <variable:other:txid>
+
+statement ok
+from quack_query_by_name('rpc', 'join transaction ''{txid}''')
+
+reconnect
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+1
+
+statement ok quack_db:other
+ROLLBACK
+
+# the session of a transaction that the server does not end
+statement ok quack_db:quack_server_con
+create macro refuse_end(id, query) as query not in ('COMMIT', 'ROLLBACK')
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_end'
+
+statement error
+insert into rpc.t values (4)
+----
+Authorization failed
+
+reconnect
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+1
+
+# a statement that needs nothing of the server works also when a ROLLBACK is still to come
+statement ok
+create table one_row as select 1 j
+
+statement error
+insert into rpc.t values (4)
+----
+Authorization failed
+
+query I
+select count(*) from duckdb_tables() where table_name = 'one_row'
+----
+1
+
+statement error
+from missing
+----
+Table with name missing does not exist
+
+reconnect
+
+# an INSERT of local rows that the server refuses leaves nothing in the session
+statement ok quack_db:quack_server_con
+create macro refuse_insert(id, query) as not contains(query, 'scan_data_from_quack_client')
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_insert'
+
+statement ok
+set variable refused_id = quack_connection_id('rpc')
+
+set variable refused_id <variable:refused_id>
+
+statement error
+insert into rpc.t select j from one_row
+----
+Authorization failed
+
+reconnect
+
+query I
+select quack_connection_id('rpc') = '{refused_id}'
+----
+true
+
+# neither does a COMMIT that the server refuses, because it takes the ROLLBACK
+statement ok quack_db:quack_server_con
+create macro refuse_commit(id, query) as query <> 'COMMIT'
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_commit'
+
+statement error
+insert into rpc.t values (4)
+----
+Authorization failed
+
+reconnect
+
+query I
+select quack_connection_id('rpc') = '{refused_id}'
+----
+true
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+# a transaction whose last statement has not run when the result begins
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_server_stream_buffer_bytes = 262144
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_target_batch_bytes = 65536
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_prepare_inline_rows = 1
+
+statement error
+select count(i) from quack_query_by_name('rpc', 'begin; select case when i = 900000 then error(''late error'')::int else i end i, hash(i) from range(1000000) t(i); commit')
+----
+late error
+
+reconnect
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+1
+
+# or one that began before, and the statement that ends it has not run
+foreach end commit rollback
+
+statement ok
+from quack_query_by_name('rpc', 'begin')
+
+onlyif end=commit
+query I
+select 42 from quack_query_by_name('rpc', 'select i, hash(i) from range(3000000) t(i); commit') limit 1
+----
+42
+
+onlyif end=rollback
+statement error
+select count(i) from quack_query_by_name('rpc', 'select case when i = 900000 then error(''late error'')::int else i end i, hash(i) from range(1000000) t(i); rollback')
+----
+late error
+
+reconnect
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+1
+
+endloop
+
+# a scan of an attached table that stops early runs until the next request of any connection
+statement ok con1
+create table rpc.big as select range i from range(3000000)
+
+statement ok
+SET quack_fetch_read_ahead = 1
+
+query I
+select 42 from rpc.big, one_row where i >= j - 1 limit 1
+----
+42
+
+query I quack_db:quack_server_con
+select state from quack_active_connections() order by all
+----
+active
+finished
+
+query I con1
+from quack_query_by_name('rpc', 'select 42')
+----
+42
+
+query I quack_db:quack_server_con
+select state from quack_active_connections() order by all
+----
+cancelled
+finished
+
+# also when that one is of the same connection and the server refuses it
+statement ok quack_db:quack_server_con
+create macro refuse_answer(id, query) as query <> 'select 42'
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_answer'
+
+query I
+select 42 from rpc.big, one_row where i >= j - 1 limit 1
+----
+42
+
+statement error
+from quack_query_by_name('rpc', 'select 42')
+----
+Authorization failed
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+query I quack_db:quack_server_con
+select state from quack_active_connections() order by all
+----
+cancelled
+finished
+
+# the server does not know a scan that it has refused, and the next statement does not fail with that
+statement ok quack_db:quack_server_con
+create macro refuse_big(id, query) as not contains(query, 'big')
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_big'
+
+statement error
+select 42 from rpc.big, one_row where i >= j - 1 limit 1
+----
+Authorization failed
+
+query I
+from quack_query_by_name('rpc', 'select 42')
+----
+42
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+# or until the end of its connection
+query I
+select 42 from rpc.big, one_row where i >= j - 1 limit 1
+----
+42
+
+reconnect
+
+query I quack_db:quack_server_con
+select state from quack_active_connections()
+----
+finished
+
+foreach setting server_stream_buffer_bytes target_batch_bytes prepare_inline_rows
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_{setting}
+
+endloop
+
+# at most eight sessions wait for the next client connection
+concurrentloop threadid 0 12
+
+statement ok
+BEGIN
+
+query I
+from rpc.t where i = 42
+----
+42
+
+sleep 500 milliseconds
+
+statement ok
+COMMIT
+
+endloop
+
+query I quack_db:quack_server_con
+select count(*) between 2 and 9 from quack_active_connections()
+----
+true
+
+statement ok con1
+detach rpc
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+0
+
+include test/template/quack_teardown.test_template

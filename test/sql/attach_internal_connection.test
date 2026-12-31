@@ -1,0 +1,79 @@
+# name: test/sql/attach_internal_connection.test
+# description: an internal connection of DuckDB uses the session of its caller only in the transaction of the caller
+# group: [sql]
+
+require parquet
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+create table t as select 3::BIGINT pos
+
+statement ok
+copy (from range(10)) to '{TEST_DIR}/numbers.parquet'
+
+statement ok
+attach {server} as rpc (token 'asdf')
+
+# a filter query and the statements of its client connection have one session
+query I con2
+select count(*) from read_parquet([{'filename': '{TEST_DIR}/numbers.parquet', 'filter_query':
+	'select coalesce(lag(pos) over (order by pos) + 1, 0) row_start, pos row_end, null::BIT bits from rpc.t
+	union all select max(range) + 4, null, null from range(1)'}])
+----
+9
+
+query I con2
+select count(*) from rpc.t
+----
+1
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+2
+
+# the function of an external resource has a transaction of its own and so a session of its own
+statement ok
+create macro create_counter(params) as table
+	select map {'count': (select count(*) from rpc.t)::VARCHAR} as handle
+
+statement ok
+create macro get_status(handle) as table
+	select 'ready' as state, map {'uri': ':memory:', 'attached_db_type': 'duckdb'} as result
+
+statement ok
+create macro destroy_counter(handle) as table select 42
+
+statement ok
+call register_external_resource_type('counter', kind := 'catalog', create_function := 'create_counter',
+	status_function := 'get_status', destroy_function := 'destroy_counter')
+
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+statement ok
+begin
+
+statement ok
+insert into rpc.t values (4)
+
+query I
+select count(*) from rpc.t
+----
+2
+
+query I
+select handle['count'] from create_external_resource('counter')
+----
+1
+
+statement ok
+commit
+
+query I
+select handle['count'] from create_external_resource('counter')
+----
+2
+
+include test/template/quack_teardown.test_template

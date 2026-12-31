@@ -1,0 +1,254 @@
+# name: test/sql/attach_lost_rollback.test
+# description: a ROLLBACK that the server did not carry out is sent again before anything else runs in the session
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+set global quack_server_max_connections = 1
+
+statement ok quack_db:quack_server_con
+set variable busy_server = (select listen_uri from quack_serve('{QUACK_SERVER}:0', token = 'asdf'))
+
+set variable busy_server <variable:quack_server_con:busy_server>
+
+statement ok quack_db:quack_server_con
+create table t as select 40 i
+
+statement ok
+create table numbers as select 42 i
+
+statement ok
+attach '{busy_server}' as busy (token 'asdf', heartbeat_timeout 3600)
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+statement ok
+BEGIN
+
+onlyif threadid=0
+statement ok
+update busy.t set i = 41
+
+# a long statement of another connection keeps the only socket of the server
+onlyif threadid=1
+sleep 500 milliseconds
+
+onlyif threadid=1
+statement ok
+from quack_query_by_name('busy', 'select sleep_ms(2000)')
+
+onlyif threadid=0
+sleep 1 second
+
+onlyif threadid=0
+statement error
+ROLLBACK
+----
+Failed to send message
+
+onlyif threadid=0
+statement error
+insert into busy.t select i from numbers
+----
+Failed to send message
+
+# the next statement of any connection sends it, so the row is free
+onlyif threadid=1
+statement ok
+update busy.t set i = i + 1
+
+onlyif threadid=0
+sleep 3 seconds
+
+onlyif threadid=0
+statement ok
+insert into busy.t select i from numbers
+
+endloop
+
+query I quack_db:quack_server_con
+from t order by i
+----
+41
+42
+
+statement ok
+detach busy
+
+statement ok quack_db:quack_server_con
+call quack_stop('{busy_server}')
+
+statement ok quack_db:quack_server_con
+reset global quack_server_max_connections
+
+# the server cannot end a scan of this table before the client reads it
+statement ok quack_db:quack_server_con
+create table big as select range i from range(3000000)
+
+statement ok quack_db:quack_server_con
+set global quack_server_stream_buffer_bytes = 262144
+
+statement ok quack_db:quack_server_con
+set global quack_target_batch_bytes = 65536
+
+statement ok
+set global quack_fetch_read_ahead = 1
+
+# a server that answers can refuse it
+statement ok quack_db:quack_server_con
+create table rollbacks as select 'refused once' as answer
+
+statement ok quack_db:quack_server_con
+create sequence attempts
+
+statement ok quack_db:quack_server_con
+create macro answer_rollback(id, query) as if(query = 'ROLLBACK', case (select answer from rollbacks) when 'late' then sleep_ms(3000) is not null when 'slow' then sleep_ms(3000) is null when 'refused' then false when 'refused once' then nextval('attempts') > 1 else true end, true)
+
+statement ok quack_db:quack_server_con
+set global quack_authorization_function = 'answer_rollback'
+
+statement ok quack_db:quack_server_con
+CALL enable_logging('Quack', storage = 'memory')
+
+statement ok con1
+attach {server} as rpc (token 'asdf', heartbeat_timeout 6)
+
+concurrentloop i 0 1
+
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+endloop
+
+# the client tries twice at once
+statement ok con1
+BEGIN
+
+statement ok con1
+update rpc.t set i = 0
+
+statement error con1
+ROLLBACK
+----
+Authorization failed
+
+statement ok quack_db:quack_server_con
+update t set i = i
+
+# another connection does not wait for a late answer, and its next statement sends it again
+statement ok quack_db:quack_server_con
+update rollbacks set answer = 'refused'
+
+statement ok
+from quack_query_by_name('rpc', 'set variable kept = 5')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+update rpc.t set i = 0
+
+statement error con1
+ROLLBACK
+----
+Authorization failed
+
+statement ok quack_db:quack_server_con
+update rollbacks set answer = 'late'
+
+query I
+select 42 from rpc.big b, numbers n where b.i >= n.i - 42 limit 1
+----
+42
+
+statement ok con2
+from quack_query_by_name('rpc', 'select 42')
+
+# the messages of the other sessions come first now, here the CANCEL of the scan
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections() where state = 'active'
+----
+0
+
+statement ok quack_db:quack_server_con
+update rollbacks set answer = 'at once'
+
+statement ok con2
+update rpc.t set i = i + 1
+
+# a session that ends does so at once, because the server has answered since then
+reconnect
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+2
+
+# it is sent once, also when a new session is opened
+statement ok con1
+BEGIN
+
+statement ok con1
+insert into rpc.t select i from numbers
+
+statement ok con3
+from quack_query_by_name('rpc', 'select 42')
+
+statement ok con1
+COMMIT
+
+# a statement of the session itself waits for the answer as long as for its own
+statement ok quack_db:quack_server_con
+update rollbacks set answer = 'refused'
+
+statement ok con1
+BEGIN
+
+statement ok con1
+update rpc.t set i = 0
+
+statement error con1
+ROLLBACK
+----
+Authorization failed
+
+statement error con1
+insert into rpc.t select i from numbers
+----
+Authorization failed
+
+statement error con1
+from quack_query_by_name('rpc', 'select 42')
+----
+Authorization failed
+
+statement ok quack_db:quack_server_con
+update rollbacks set answer = 'slow'
+
+# the server carries out the ROLLBACK of this request too late for it, and then has no transaction for the next one
+statement ok con2
+from quack_query_by_name('rpc', 'select 42')
+
+statement ok con1
+insert into rpc.t select i from numbers
+
+query I quack_db:quack_server_con
+from t order by i
+----
+42
+42
+42
+43
+
+# nothing is sent for a session that has ended, no heartbeat either, and no CANCEL for an INSERT that was not sent
+query I quack_db:quack_server_con
+select count(*) from duckdb_logs_parsed('Quack') where error like '%Invalid connection id%' or error like '%a different query%'
+----
+0
+
+statement ok quack_db:quack_server_con
+reset global quack_authorization_function
+
+include test/template/quack_teardown.test_template

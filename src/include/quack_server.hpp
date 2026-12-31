@@ -42,14 +42,28 @@ struct QuackStatementState {
 	ErrorData abort_error DUCKDB_GUARDED_BY(lock);
 };
 
-struct QuackConnection {
-	QuackConnection(string connection_id_p, idx_t heartbeat_timeout_seconds_p);
-	~QuackConnection();
+//! What a login and the connections that the client opens from it have in common
+struct QuackLogin {
+	QuackLogin(string connection_id_p, idx_t heartbeat_timeout_seconds_p);
 
 	//! Renew unless the timeout has already elapsed. Once expired, a lease cannot be revived.
 	bool TryRenewLease();
 	//! True if the lease timeout has elapsed, latching the expiry ("cannot be revived").
 	bool LeaseExpiredLocked(time_point<steady_clock> now) DUCKDB_REQUIRES(lease_lock);
+
+	//! The id that the authentication function has accepted, the authorization function gets it
+	const string connection_id;
+
+	//! Heartbeat and lease variables
+	const idx_t heartbeat_timeout_seconds;
+	annotated_mutex lease_lock;
+	time_point<steady_clock> lease_last_renewed_at DUCKDB_GUARDED_BY(lease_lock);
+	bool lease_expired DUCKDB_GUARDED_BY(lease_lock) = false;
+};
+
+struct QuackConnection {
+	QuackConnection(string connection_id_p, shared_ptr<QuackLogin> login_p);
+	~QuackConnection();
 
 	//! Guards the session state below and the result cache. Never held across a statement.
 	mutex lock;
@@ -64,6 +78,7 @@ struct QuackConnection {
 	//! Rows held by result_cache
 	atomic<idx_t> cached_rows {DConstants::INVALID_INDEX};
 	string connection_id;
+	shared_ptr<QuackLogin> login;
 
 	void SyncCachedRows() {
 		cached_rows = result_cache ? result_cache->retained_rows : DConstants::INVALID_INDEX;
@@ -82,12 +97,6 @@ struct QuackConnection {
 	//! Stable per-client reconnect key: HMAC-SHA256(server_hmac_key, client_id). Intentionally excludes
 	//! connection_id so it stays identical across (re)connections for the same client_id. Empty if no client_id.
 	string client_id_hash;
-
-	//! Heartbeat and lease variables
-	const idx_t heartbeat_timeout_seconds;
-	annotated_mutex lease_lock;
-	time_point<steady_clock> lease_last_renewed_at DUCKDB_GUARDED_BY(lease_lock);
-	bool lease_expired DUCKDB_GUARDED_BY(lease_lock) = false;
 
 	string sql_query;
 	//! Read unlocked by the cache sweep and the connection listing, so it must be atomic.
@@ -144,8 +153,7 @@ public:
 	virtual void Close() {};
 
 	shared_ptr<QuackConnection> GetConnection(const string &connection_id);
-	string CreateNewConnection(const string &connection_id, const string &client_id_hash,
-	                           idx_t heartbeat_timeout_seconds);
+	string CreateNewConnection(const string &connection_id, shared_ptr<QuackLogin> login, const string &client_id_hash);
 	bool DisconnectConnection(const string &connection_id);
 
 	string GenerateConnectionId();

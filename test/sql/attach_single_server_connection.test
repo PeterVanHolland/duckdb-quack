@@ -1,0 +1,141 @@
+# name: test/sql/attach_single_server_connection.test
+# description: a server with a single socket serves all client connections of an attached database
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+set global quack_server_max_connections = 1
+
+statement ok quack_db:quack_server_con
+set variable busy_server = (select listen_uri from quack_serve('{QUACK_SERVER}:0', token = 'asdf'))
+
+set variable busy_server <variable:quack_server_con:busy_server>
+
+statement ok quack_db:quack_server_con
+create table t(i int)
+
+statement ok
+create table numbers as select 1 i
+
+loop i 0 20
+
+statement ok con1
+attach '{busy_server}' as rpc (token 'asdf')
+
+statement ok
+from quack_query_by_name('rpc', 'set threads = 2')
+
+reconnect
+
+query I con1
+from quack_query_by_name('rpc', 'select 42')
+----
+42
+
+query I con2
+from quack_query_by_name('rpc', 'select 43')
+----
+43
+
+# the end of an attached database ends all its sessions
+statement ok con1
+detach rpc
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+0
+
+# until the server takes the next socket
+sleep 100 milliseconds
+
+endloop
+
+# an idle client connection keeps its session, although no heartbeat gets through for longer than the lease
+statement ok con1
+attach '{busy_server}' as rpc (token 'asdf', heartbeat_timeout 2)
+
+query I con1
+from quack_query_by_name('rpc', 'select 42')
+----
+42
+
+loop i 0 3
+
+statement ok con2
+from quack_query_by_name('rpc', 'select sleep_ms(1500)')
+
+endloop
+
+query I con1
+from quack_query_by_name('rpc', 'select 42')
+----
+42
+
+statement ok con1
+detach rpc
+
+sleep 100 milliseconds
+
+# the end reaches the server also while another client takes the socket whenever it is free
+statement ok con1
+attach '{busy_server}' as rpc (token 'asdf')
+
+statement ok con1
+from quack_query_by_name('rpc', 'begin; insert into t values (1)')
+
+concurrentloop threadid 0 2
+
+onlyif threadid=0
+loop i 0 200
+
+onlyif threadid=0
+statement maybe
+from quack_query('{busy_server}', 'select sleep_ms(5)', token := 'asdf')
+----
+Failed to send message
+
+endloop
+
+onlyif threadid=1
+sleep 100 milliseconds
+
+onlyif threadid=1
+statement ok
+detach rpc
+
+endloop
+
+query I quack_db:quack_server_con
+select count(*) from quack_active_connections()
+----
+0
+
+# an INSERT that the server refuses ends over the socket that it has
+statement ok quack_db:quack_server_con
+create macro refuse_insert(id, query) as not contains(query, 'scan_data_from_quack_client')
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_insert'
+
+statement ok con1
+attach '{busy_server}' as rpc (token 'asdf')
+
+statement ok con1
+set variable refused_id = quack_connection_id('rpc')
+
+statement error con1
+insert into rpc.t select i from numbers
+----
+Authorization failed
+
+query I con1
+select quack_connection_id('rpc') = getvariable('refused_id')
+----
+true
+
+statement ok quack_db:quack_server_con
+call quack_stop('{busy_server}')
+
+include test/template/quack_teardown.test_template

@@ -21,7 +21,6 @@
 #include "quack_message.hpp"
 #include "quack_client.hpp"
 #include "storage/quack_transaction.hpp"
-#include "quack_session_state.hpp"
 
 #include <exception>
 
@@ -31,21 +30,17 @@ namespace duckdb {
 
 QuackCatalog::QuackCatalog(AttachedDatabase &db_p, const QuackClientEndpoint &endpoint, ClientContext &context,
                            const string &token, string client_id, idx_t heartbeat_timeout_seconds)
-    : Catalog(db_p) {
-	// connect to the server
-	client_connection =
-	    QuackClientConnection::Connect(context, endpoint, token, std::move(client_id), heartbeat_timeout_seconds);
-
-	// load the entire catalog up-front
-	auto load_info = LoadCatalog(context);
-	snapshot = make_shared_ptr<QuackSchemaSet>(context, *this, load_info);
+    : Catalog(db_p), connection_pool(make_shared_ptr<QuackConnectionPool>(
+                         context, endpoint, token, std::move(client_id), heartbeat_timeout_seconds)) {
+	// connect to the server and load the entire catalog up-front
+	snapshot = {LoadSnapshot(context, *connection_pool->GetConnection(context)), InvalidatedVersion()};
 }
 
-QuackLoadCatalogData QuackCatalog::LoadCatalog(ClientContext &context) {
-	QuackLoadCatalogData result;
-	result.schemas = ExecuteCommandInternal(context, QuackSchemaSet::GetLoadQuery());
-	result.tables = ExecuteCommandInternal(context, QuackTableSet::GetLoadQuery());
-	return result;
+shared_ptr<QuackSchemaSet> QuackCatalog::LoadSnapshot(ClientContext &context, const QuackClientConnection &connection) {
+	QuackLoadCatalogData load_data;
+	load_data.schemas = ExecuteCommandInternal(context, connection, QuackSchemaSet::GetLoadQuery());
+	load_data.tables = ExecuteCommandInternal(context, connection, QuackTableSet::GetLoadQuery());
+	return make_shared_ptr<QuackSchemaSet>(context, *this, load_data);
 }
 
 QuackCatalog::~QuackCatalog() {
@@ -101,12 +96,14 @@ optional_ptr<SchemaCatalogEntry> QuackCatalog::LookupSchema(CatalogTransaction t
 	return entry->Cast<SchemaCatalogEntry>();
 }
 
-unique_ptr<ColumnDataCollection> QuackCatalog::ExecuteCommandInternal(ClientContext &context, const string &query) {
+unique_ptr<ColumnDataCollection> QuackCatalog::ExecuteCommandInternal(ClientContext &context,
+                                                                      const QuackClientConnection &connection,
+                                                                      const string &query) {
 	auto chunk_collection = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator());
 	// get a client to query
-	auto client = client_connection->Checkout(context);
-	auto response =
-	    client.Request<PrepareResponseMessage>(context, make_uniq<PrepareRequestMessage>(GetConnectionId(), query, 0));
+	auto client = connection.Checkout(context);
+	auto response = client.Request<PrepareResponseMessage>(
+	    context, make_uniq<PrepareRequestMessage>(connection.ConnectionId(), query, 0));
 	chunk_collection->Initialize(response->Types());
 	for (auto &chunk : response->MutableResults()) {
 		chunk_collection->Append(chunk->Chunk());
@@ -120,7 +117,8 @@ unique_ptr<ColumnDataCollection> QuackCatalog::ExecuteCommandInternal(ClientCont
 		for (idx_t batch_index = 1;; batch_index++) {
 			// ack everything before this batch: we never ask for an earlier batch again
 			auto fetch_response = client.Request<FetchResponseMessage>(
-			    context, make_uniq<FetchRequestMessage>(GetConnectionId(), query_uuid, batch_index, batch_index - 1));
+			    context,
+			    make_uniq<FetchRequestMessage>(connection.ConnectionId(), query_uuid, batch_index, batch_index - 1));
 			if (fetch_response->MutableResults().empty()) {
 				// an empty FETCH is how the server says the result is exhausted (cf. QuackScan)
 				break;
@@ -133,77 +131,162 @@ unique_ptr<ColumnDataCollection> QuackCatalog::ExecuteCommandInternal(ClientCont
 	return chunk_collection;
 }
 
-shared_ptr<QuackClientConnection> QuackCatalog::GetClientConnection() {
-	return client_connection;
+optional_ptr<QuackTransaction> QuackCatalog::FindStartedTransaction(ClientContext &context) {
+	// Transaction::Get would add this database to the transaction of the client, which only some statements do
+	auto transaction = Transaction::TryGet(context, GetAttached());
+	if (!transaction || !transaction->Cast<QuackTransaction>().IsStarted()) {
+		return nullptr;
+	}
+	return transaction->Cast<QuackTransaction>();
+}
+
+shared_ptr<QuackClientConnection> QuackCatalog::GetClientConnection(ClientContext &context, bool needs_own_session) {
+	if (connection_pool->ServesConnection(context)) {
+		// the server would run every statement in the next session, without an end
+		throw InvalidInputException("A statement cannot route back through its own connection (database %s is "
+		                            "attached through the connection this statement runs for)",
+		                            connection_pool->Endpoint().Address().ToString());
+	}
+	if (auto transaction = FindStartedTransaction(context)) {
+		return transaction->GetConnection(context, needs_own_session);
+	}
+	return connection_pool->GetConnection(context);
 }
 
 void QuackCatalog::Refresh(ClientContext &context) {
-	Invalidate();
+	MarkChanged(context);
+	auto transaction = FindStartedTransaction(context);
+	if (transaction) {
+		Invalidate();
+	}
 	GetSchemas(context);
-}
-
-void QuackCatalog::Invalidate() {
-	lock_guard<mutex> guard(snapshot_lock);
-	invalidated_version++;
-}
-
-void QuackCatalog::InvalidateIfChangedSince(idx_t version) {
-	lock_guard<mutex> guard(snapshot_lock);
-	if (invalidated_version != version) {
-		invalidated_version++;
+	if (!transaction) {
+		// the committed catalog, also for the statements that the server runs for a connection and that cannot load it
+		AcquireSnapshot(context);
 	}
 }
 
-idx_t QuackCatalog::InvalidatedVersion() {
-	lock_guard<mutex> guard(snapshot_lock);
-	return invalidated_version;
+void QuackCatalog::Invalidate() {
+	++*invalidated_version;
 }
 
-bool QuackCatalog::ServesOwnConnection(ClientContext &context) {
-	auto session = QuackSessionState::Get(context);
-	return session && session->ConnectionId() == GetConnectionId();
+idx_t QuackCatalog::InvalidatedVersion() const {
+	return *invalidated_version;
+}
+
+void QuackCatalog::MarkChanged(ClientContext &context) {
+	if (connection_pool->GetStatementUse(context) == QuackStatementUse::CATALOG) {
+		// a statement does not go on without its own changes
+		connection_pool->SetStatementUse(context, QuackStatementUse::SESSION);
+	}
+	if (auto transaction = FindStartedTransaction(context)) {
+		// the others see the change after the COMMIT
+		transaction->MarkCatalogChanged();
+		return;
+	}
+	Invalidate();
+	auto connection = connection_pool->FindConnection(context);
+	if (connection && !connection->IsClean()) {
+		connection->SetChangedCatalog(connection->InTransaction());
+	}
+}
+
+void QuackCatalog::UseSession(ClientContext &context, const QuackClientConnection &connection) {
+	if (connection_pool->GetStatementUse(context) == QuackStatementUse::CATALOG) {
+		return;
+	}
+	bool is_current;
+	if (auto transaction = FindStartedTransaction(context)) {
+		is_current = transaction->IsCurrent();
+	} else {
+		is_current = GetSnapshot(connection).version == optional_idx(InvalidatedVersion());
+	}
+	connection_pool->SetStatementUse(context, is_current ? QuackStatementUse::CATALOG : QuackStatementUse::SESSION);
+}
+
+QuackSnapshot QuackCatalog::GetSnapshot(const QuackClientConnection &connection) {
+	auto own_snapshot = connection.GetSnapshot();
+	lock_guard<mutex> guard(snapshot_lock);
+	return own_snapshot.schemas ? own_snapshot : snapshot;
+}
+
+bool QuackCatalog::InvalidateSession(ClientContext &context, QuackClientConnection &connection,
+                                     bool joins_transaction) {
+	auto own_snapshot = connection.GetSnapshot();
+	if (joins_transaction || own_snapshot.in_transaction) {
+		connection.SetSnapshot({own_snapshot.schemas, optional_idx()});
+	}
+	// the others can see the changes of the session now, and the transaction those of the others
+	bool changes_catalog = connection.ChangedCatalog() || FindStartedTransaction(context);
+	if (changes_catalog) {
+		Invalidate();
+	}
+	if (!connection.InTransaction()) {
+		connection.SetChangedCatalog(false);
+	}
+	return changes_catalog;
 }
 
 QuackSchemaSet &QuackCatalog::GetSchemas(ClientContext &context) {
+	auto &transaction = QuackTransaction::Get(context, *this);
+	// a load of the transaction can wait for a statement that the server runs for one of the connections
+	if (!connection_pool->ServesConnection(context)) {
+		if (auto own_schemas = transaction.GetOwnSchemas(context)) {
+			return *own_schemas;
+		}
+	}
 	auto current = AcquireSnapshot(context);
 	auto &result = *current;
-	QuackTransaction::Get(context, *this).Retain(std::move(current));
+	transaction.Retain(std::move(current));
 	return result;
 }
 
 shared_ptr<QuackSchemaSet> QuackCatalog::AcquireSnapshot(ClientContext &context) {
-	auto uses_published = ServesOwnConnection(context);
+	auto uses_published = connection_pool->ServesConnection(context);
 	unique_lock<mutex> guard(snapshot_lock);
-	while (loaded_version != invalidated_version && !uses_published && loading_context.get() != &context) {
-		if (loading_context) {
+	// a lookup does not wait for later changes
+	auto needed_version = InvalidatedVersion();
+	while (snapshot.version.GetIndex() < needed_version && !uses_published) {
+		if (is_loading) {
+			if (loading_thread == ThreadUtil::GetThreadId()) {
+				// the load looks up entries in the former catalog
+				return snapshot.schemas;
+			}
 			snapshot_loaded.wait(guard);
 			continue;
 		}
-		auto target_version = invalidated_version;
-		loading_context = &context;
+		auto target_version = InvalidatedVersion();
+		is_loading = true;
+		loading_thread = ThreadUtil::GetThreadId();
 		guard.unlock();
 		shared_ptr<QuackSchemaSet> fresh;
 		std::exception_ptr failure;
 		try {
-			auto load_data = LoadCatalog(context);
-			fresh = make_shared_ptr<QuackSchemaSet>(context, *this, load_data);
+			auto connection = connection_pool->FindConnection(context);
+			auto use = connection_pool->GetStatementUse(context);
+			if (connection && connection->IsFree() && use == QuackStatementUse::NONE) {
+				fresh = LoadSnapshot(context, *connection);
+			} else {
+				// the session can see another catalog, or have a query that the load would end
+				connection = connection_pool->OpenConnection(context);
+				fresh = LoadSnapshot(context, *connection);
+				connection_pool->CloseConnection(std::move(connection));
+			}
 		} catch (...) {
 			failure = std::current_exception();
 		}
 		guard.lock();
-		loading_context = nullptr;
+		is_loading = false;
 		snapshot_loaded.notify_all();
 		if (failure) {
 			std::rethrow_exception(failure);
 		}
-		snapshot = std::move(fresh);
-		loaded_version = target_version;
+		snapshot = {std::move(fresh), target_version};
 	}
-	return snapshot;
-}
-
-const string &QuackCatalog::GetConnectionId() {
-	return client_connection->ConnectionId();
+	if (!uses_published) {
+		connection_pool->SetStatementUse(context, QuackStatementUse::CATALOG);
+	}
+	return snapshot.schemas;
 }
 
 QuackCatalog &QuackCatalog::GetQuackCatalog(ClientContext &context, Value &catalog_name) {
@@ -246,7 +329,7 @@ optional_ptr<CatalogEntry> QuackCatalog::CreateSchema(CatalogTransaction transac
 	remote_info->StripCatalogQualification();
 	auto &quack_transaction = QuackTransaction::Get(transaction);
 	quack_transaction.Query(transaction.GetContext(), remote_info->ToString());
-	Invalidate();
+	MarkChanged(transaction.GetContext());
 
 	auto existing = target_set.get().GetEntry(info.SchemaName().GetIdentifierName());
 	if (existing && info.on_conflict != OnCreateConflict::REPLACE_ON_CONFLICT) {
@@ -328,7 +411,7 @@ bool QuackCatalog::InMemory() {
 	return false;
 }
 string QuackCatalog::GetDBPath() {
-	return client_connection->Endpoint().Address().ToString();
+	return connection_pool->Endpoint().Address().ToString();
 }
 
 void QuackCatalog::DropSchema(ClientContext &context, DropInfo &info) {
@@ -342,9 +425,8 @@ void QuackCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	}
 	auto drop_info = info.Copy();
 	drop_info->SetQualifiedName(remote_name);
-	auto &transaction = QuackTransaction::Get(context, *this);
-	transaction.Query(context, drop_info->ToString());
-	Invalidate();
+	QuackTransaction::Get(context, *this).Query(context, drop_info->ToString());
+	MarkChanged(context);
 }
 
 bool QuackCatalog::SupportsPushdown(const TableRef &ref) {

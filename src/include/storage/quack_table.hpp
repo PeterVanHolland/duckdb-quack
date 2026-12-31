@@ -10,10 +10,14 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/column_index.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 
 namespace duckdb {
+class PrepareRequestMessage;
+class PrepareResponseMessage;
 class QuackCatalog;
+class QuackLeasedClient;
 class QuackSchemaCatalogEntry;
 
 class QuackTableSet : public QuackCatalogSet {
@@ -40,8 +44,17 @@ public:
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
+	//! Send a query that selects these columns of the table, or all of them when the list is empty. Throws when they
+	//! are not the columns that the client knows, because the table on the server has changed.
+	unique_ptr<PrepareResponseMessage> SelectColumns(ClientContext &context, QuackLeasedClient &client,
+	                                                 unique_ptr<PrepareRequestMessage> message,
+	                                                 const vector<ColumnIndex> &column_ids) const;
+
 protected:
 	ColumnList columns;
+
+private:
+	bool HasColumns(const PrepareResponseMessage &response, const vector<ColumnIndex> &column_ids) const;
 };
 
 } // namespace duckdb
