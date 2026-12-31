@@ -265,6 +265,14 @@ public:
 	}
 	void SetInTransaction(bool in_transaction_p) {
 		in_transaction = in_transaction_p;
+		runs_transaction = false;
+	}
+	//! Whether reads go on in its transaction, known since the last statement that can have ended it
+	bool RunsTransaction() const {
+		return runs_transaction;
+	}
+	void SetRunsTransaction() {
+		runs_transaction = true;
 	}
 	//! Whether the next statement runs in a session that is like a new one
 	bool IsClean() const {
@@ -325,6 +333,7 @@ private:
 	atomic<bool> has_settings {false};
 	atomic<bool> keeps_state {false};
 	atomic<bool> in_transaction {false};
+	atomic<bool> runs_transaction {false};
 	atomic<bool> has_transaction {false};
 	atomic<bool> changed_catalog {false};
 	mutable mutex snapshot_lock;

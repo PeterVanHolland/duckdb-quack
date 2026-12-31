@@ -28,6 +28,8 @@ public:
 	void Start();
 	//! Forcibly start a transaction - ensure we actually start a transaction server-side
 	void ForceStart(ClientContext &context);
+	//! Start it for a read if the client is in an explicit transaction, so all reads of that one see the same state
+	void StartForRead(ClientContext &context);
 	void Commit(ClientContext &context);
 	void Rollback(ClientContext &context);
 
@@ -70,6 +72,8 @@ private:
 private:
 	QuackCatalog &quack_catalog;
 	atomic<QuackTransactionState> transaction_state;
+	//! The role is not allowed to begin a transaction, so the reads go on without one
+	atomic<bool> is_refused {false};
 	mutex start_lock;
 	//! The one that began the transaction, there before the transaction counts as started
 	shared_ptr<QuackClientConnection> connection;

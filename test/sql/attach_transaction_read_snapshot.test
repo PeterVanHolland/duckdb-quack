@@ -1,0 +1,362 @@
+# name: test/sql/attach_transaction_read_snapshot.test
+# description: every read of an explicit transaction sees the same state of the server
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+CREATE TABLE t AS SELECT 1 AS i
+
+statement ok quack_db:quack_server_con
+CREATE VIEW v AS FROM t
+
+statement ok
+ATTACH {server} AS rpc (TOKEN 'asdf')
+
+# the local table keeps the client from sending the whole statement to the server
+statement ok
+CREATE TABLE one_row AS SELECT 1 AS j
+
+foreach source t v
+
+statement ok
+PREPARE rows_of_{source} AS SELECT count(*) FROM rpc.{source}, one_row
+
+statement ok
+BEGIN
+
+query I
+EXECUTE rows_of_{source}
+----
+1
+
+statement ok quack_db:quack_server_con
+INSERT INTO t VALUES (2)
+
+query I
+SELECT count(*) FROM rpc.{source}, one_row
+----
+1
+
+query I
+SELECT count(*) FROM rpc.{source}
+----
+1
+
+statement ok
+COMMIT
+
+query I
+EXECUTE rows_of_{source}
+----
+2
+
+statement ok quack_db:quack_server_con
+DELETE FROM t WHERE i = 2
+
+# a row that another client adds behind the read is not deleted
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TABLE copied AS SELECT i FROM rpc.{source} LEFT JOIN one_row ON i = j
+
+statement ok quack_db:quack_server_con
+INSERT INTO t VALUES (2)
+
+statement ok
+DELETE FROM rpc.t
+
+statement ok
+COMMIT
+
+query I
+SELECT i FROM rpc.t
+----
+2
+
+statement ok quack_db:quack_server_con
+UPDATE t SET i = 1
+
+# an error of the BEGIN ends the read
+statement ok quack_db:quack_server_con
+CREATE OR REPLACE MACRO break_begin(id, query) AS if(query = 'BEGIN TRANSACTION', 'SELECT ''x''::INT', query)
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'break_begin'
+
+statement ok
+BEGIN
+
+statement error
+SELECT count(*) FROM rpc.{source}, one_row
+----
+Could not convert string
+
+statement ok
+ROLLBACK
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+endloop
+
+# a read outside a transaction does not begin one on the server, and the reads of a transaction share one
+statement ok
+CALL enable_logging('Quack')
+
+foreach source t v
+
+query I
+SELECT count(*) FROM rpc.{source}, one_row
+----
+1
+
+endloop
+
+statement ok
+BEGIN
+
+foreach source t v
+
+query I
+SELECT count(*) FROM rpc.{source}, one_row
+----
+1
+
+endloop
+
+statement ok
+COMMIT
+
+query I
+SELECT query FROM duckdb_logs_parsed('Quack') WHERE query <> '' ORDER BY timestamp
+----
+SELECT NULL::BOOLEAN FROM main.t
+FROM main.v
+BEGIN TRANSACTION
+SELECT NULL::BOOLEAN FROM main.t
+FROM main.v
+COMMIT
+
+# a role that is not allowed to begin a transaction reads without one and does not try it again
+statement ok quack_db:quack_server_con
+CREATE MACRO refuse_begin(id, query) AS query <> 'BEGIN TRANSACTION'
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_begin'
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+foreach source t v
+
+query I
+SELECT count(*) FROM rpc.{source}, one_row
+----
+1
+
+endloop
+
+statement ok
+COMMIT
+
+query I
+SELECT query FROM duckdb_logs_parsed('Quack') WHERE query <> '' ORDER BY timestamp
+----
+BEGIN TRANSACTION
+SELECT NULL::BOOLEAN FROM main.t
+FROM main.v
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+# a scan that the optimizer removes does not disturb the one that is left
+statement ok quack_db:quack_server_con
+CREATE TABLE big AS FROM range(1000000)
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM (FROM quack_query_by_name('rpc', 'FROM big'), one_row UNION ALL FROM rpc.t, one_row WHERE false)
+----
+1000000
+
+statement ok
+COMMIT
+
+# a transaction that the user begins with SQL text goes on with the reads, also for a role that may not ask for it
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok quack_db:quack_server_con
+CREATE MACRO refuse_question(id, query) AS NOT contains(query, 'current_transaction_id')
+
+foreach authorization quack_nop_authorization refuse_question
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = '{authorization}'
+
+foreach begin BEGIN EXPLAIN(ANALYZE(true),ANALYZE)BEGIN
+
+statement ok
+BEGIN
+
+statement ok
+CALL quack_query_by_name('rpc', '{begin}; INSERT INTO t VALUES (3)')
+
+foreach source t v
+
+query I
+SELECT count(*) FROM rpc.{source}, one_row
+----
+2
+
+endloop
+
+statement ok
+COMMIT
+
+statement ok
+CALL quack_query_by_name('rpc', 'ROLLBACK')
+
+endloop
+
+endloop
+
+# only the EXPLAIN needs a question, one for both reads
+query I
+SELECT count(*) FROM duckdb_logs_parsed('Quack') WHERE contains(query, 'current_transaction_id')
+----
+3
+
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_authorization_function
+
+# the reads begin a transaction after texts that leave none, also when the client has to ask the server
+statement ok quack_db:quack_server_con
+CREATE MACRO current_transaction_id() AS 1
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_server_stream_buffer_bytes = 262144
+
+statement ok quack_db:quack_server_con
+ATTACH {server} AS downstream (TOKEN 'asdf')
+
+statement ok
+SET VARIABLE texts = ['ROLLBACK', 'BEGIN; SELECT ''' || repeat('x', 65536) || '''; COMMIT', 'FROM range(1000000); SELECT error(''too late''); BEGIN', 'BEGIN; EXPLAIN (ANALYZE "(") COMMIT', 'CONNECT downstream; BEGIN', 'DISCONNECT']
+
+loop i 1 7
+
+statement maybe
+CALL quack_query_by_name('rpc', getvariable('texts')[{i}])
+----
+<REGEX>:.*(no transaction is active|too late).*
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM rpc.t, one_row
+----
+1
+
+statement ok quack_db:quack_server_con
+INSERT INTO t VALUES (4)
+
+query I
+SELECT count(*) FROM rpc.t, one_row
+----
+1
+
+statement ok
+COMMIT
+
+statement ok quack_db:quack_server_con
+DELETE FROM t WHERE i = 4
+
+endloop
+
+# a ROLLBACK that is refused in front of the BEGIN is not taken for a refused BEGIN
+statement ok quack_db:quack_server_con
+CREATE SEQUENCE attempts
+
+statement ok quack_db:quack_server_con
+CREATE MACRO refuse_rollback(id, query) AS if(query = 'ROLLBACK', nextval('attempts') > 3, true)
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_authorization_function = 'refuse_rollback'
+
+statement ok
+BEGIN
+
+statement ok
+SELECT count(*) FROM rpc.t
+
+statement error
+ROLLBACK
+----
+Authorization failed
+
+statement ok
+BEGIN
+
+statement error
+SELECT count(*) FROM rpc.t, one_row
+----
+Authorization failed
+
+statement ok
+ROLLBACK
+
+# a connection reads in the shared transaction that another one begins behind its bind
+statement ok con1
+SET VARIABLE own_server = (SELECT listen_uri FROM quack_serve('{QUACK_SERVER}:0', token := 'asdf'))
+
+statement ok con1
+BEGIN
+
+statement ok con1
+SET VARIABLE read_elsewhere = format('JOIN TRANSACTION ''{}''; FROM rpc.t, one_row; COMMIT', share_transaction())
+
+query I con1
+SELECT count(*) FROM rpc.t, (SELECT count(*) FROM quack_query(getvariable('own_server'),
+getvariable('read_elsewhere'), token := 'asdf')), quack_query({server}, 'INSERT INTO t VALUES (5)', token := 'asdf')
+----
+1
+
+statement ok con1
+ROLLBACK
+
+statement ok con1
+BEGIN
+
+statement ok con1
+SET VARIABLE read_elsewhere = format('JOIN TRANSACTION ''{}''; FROM rpc.t, one_row; COMMIT', share_transaction())
+
+statement error con1
+SELECT count(*) FROM rpc.t, (SELECT count(*) FROM quack_query(getvariable('own_server'),
+getvariable('read_elsewhere'), token := 'asdf')), rpc.v
+----
+Multiple streaming scans
+
+statement ok con1
+ROLLBACK
+
+statement ok con1
+CALL quack_stop(getvariable('own_server'))
+
+foreach option use_transaction use_explicit_transaction refresh_catalog
+
+statement error
+CALL quack_query_by_name('rpc', 'FROM t', {option} := NULL)
+----
+cannot be null
+
+endloop
+
+include test/template/quack_teardown.test_template
