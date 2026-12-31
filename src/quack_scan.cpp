@@ -10,6 +10,7 @@
 #include "quack_client.hpp"
 #include "quack_fetch_ahead.hpp"
 #include "storage/quack_catalog.hpp"
+#include "storage/quack_table.hpp"
 #include "storage/quack_transaction.hpp"
 
 #include <queue>
@@ -264,8 +265,9 @@ unique_ptr<GlobalTableFunctionState> QuackScanInitGlobal(ClientContext &context,
 		auto &client_connection = *bind_data.client_connection;
 		auto client = client_connection.Checkout(context);
 		query_uuid = UUID::GenerateRandomUUID();
-		auto response_message = client.Request<PrepareResponseMessage>(
-		    context, make_uniq<PrepareRequestMessage>(client_connection.ConnectionId(), query, query_uuid));
+		auto message = make_uniq<PrepareRequestMessage>(client_connection.ConnectionId(), query, query_uuid);
+		auto &table = bind_data.table_entry->Cast<QuackTableCatalogEntry>();
+		auto response_message = table.SelectColumns(context, client, std::move(message), input.column_indexes);
 		needs_more_fetch = response_message->NeedsMoreFetch();
 		// fetch the result
 		for (auto &chunk_ref : response_message->MutableResults()) {

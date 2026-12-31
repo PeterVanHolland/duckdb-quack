@@ -1,4 +1,7 @@
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
@@ -32,10 +35,26 @@ string StructPrototype(const vector<LogicalType> &types) {
 	return result + ")";
 }
 
+//! Throws when the columns that the rows were made for are not the same any more. An empty list stands for all columns
+//! of the table in their order.
+void VerifyColumns(ClientContext &context, QuackLeasedClient &client, const QuackTableCatalogEntry &table,
+                   const string &connection_id, const string &query, const vector<ColumnIndex> &columns) {
+	try {
+		table.SelectColumns(context, client, make_uniq<PrepareRequestMessage>(connection_id, query, 0), columns);
+	} catch (std::exception &ex) {
+		// the server can refuse to show the table to a client that is only allowed to insert
+		if (ErrorData(ex).Type() != ExceptionType::INVALID_INPUT) {
+			throw;
+		}
+	}
+}
+
 } // namespace
 
-QuackInsert::QuackInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table)
-    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1), table(&table), schema(nullptr) {
+QuackInsert::QuackInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table,
+                         vector<ColumnIndex> columns_p)
+    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, op.types, 1), table(&table),
+      columns(std::move(columns_p)), schema(nullptr) {
 }
 
 QuackInsert::QuackInsert(PhysicalPlan &physical_plan, LogicalOperator &op, SchemaCatalogEntry &schema,
@@ -70,10 +89,14 @@ unique_ptr<GlobalSinkState> QuackInsert::GetGlobalSinkState(ClientContext &conte
 	auto stream_id = UUID::ToString(UUID::GenerateRandomUUID());
 	auto query_uuid = UUID::GenerateRandomUUID();
 	// The remote name carries the full nested-schema path, so the server resolves the same table.
-	auto remote_name = table_entry->schema.Cast<QuackSchemaCatalogEntry>().GetRemoteName(table_entry->name);
-	auto sql = StringUtil::Format(
-	    "INSERT INTO %s SELECT * FROM scan_data_from_quack_client(%s, NULL::%s, ordered := %s)", remote_name.ToString(),
-	    SQLString(stream_id), StructPrototype(types), order_mode != AppendOrderMode::UNORDERED ? "true" : "false");
+	auto remote_name = table_entry->schema.Cast<QuackSchemaCatalogEntry>().GetRemoteName(table_entry->name).ToString();
+	auto column_names = StringUtil::Join(columns, ", ", [&](const ColumnIndex &column) {
+		return SQLQuotedIdentifier::ToString(table->GetColumn(LogicalIndex(column.GetPrimaryIndex())).Name());
+	});
+	auto sql =
+	    StringUtil::Format("INSERT INTO %s%s SELECT * FROM scan_data_from_quack_client(%s, NULL::%s, ordered := %s)",
+	                       remote_name, table ? " (" + column_names + ")" : "", SQLString(stream_id),
+	                       StructPrototype(types), order_mode != AppendOrderMode::UNORDERED ? "true" : "false");
 
 	if (!context.transaction.IsAutoCommit()) {
 		QuackTransaction::Get(context, quack_catalog).ForceStart(context);
@@ -82,6 +105,13 @@ unique_ptr<GlobalSinkState> QuackInsert::GetGlobalSinkState(ClientContext &conte
 	// inline_rows = 0, because the statement waits for our batches and has no row to answer with. The
 	// scan registers the stream while it binds, so PREPARE must land before the first batch.
 	auto client = quack_catalog.GetClientConnection()->Checkout(context);
+	if (table) {
+		// a statement that writes all columns can go by their order
+		auto has_all_columns = columns.size() == table->GetColumns().PhysicalColumnCount();
+		auto query = StringUtil::Format("SELECT %s FROM %s LIMIT 0", has_all_columns ? "*" : column_names, remote_name);
+		VerifyColumns(context, client, *table_entry, quack_catalog.GetConnectionId(), query,
+		              has_all_columns ? vector<ColumnIndex>() : columns);
+	}
 	auto prepare = make_uniq<PrepareRequestMessage>(quack_catalog.GetConnectionId(), sql, query_uuid);
 	prepare->SetInlineRows(optional_idx(0));
 	client.Request<PrepareResponseMessage>(context, std::move(prepare));
@@ -151,6 +181,39 @@ static void ConfigureOrdering(ClientContext &context, QuackInsert &insert, Physi
 	}
 }
 
+//! Removes the columns that the statement leaves out from its rows, so that the server fills in its default values.
+//! Returns the others.
+static vector<ColumnIndex> RemoveDefaultValues(PhysicalPlanGenerator &planner, LogicalInsert &op,
+                                               optional_ptr<PhysicalOperator> &plan) {
+	auto &defaults = op.bound_defaults;
+	// the plan has taken the default value of each column that the statement leaves out, DEFAULT VALUES keeps them
+	auto has_values = std::any_of(defaults.begin(), defaults.end(),
+	                              [](const unique_ptr<Expression> &default_value) { return default_value != nullptr; });
+	auto projection = plan->type == PhysicalOperatorType::PROJECTION ? &plan->Cast<PhysicalProjection>() : nullptr;
+	vector<ColumnIndex> columns;
+	vector<LogicalType> types;
+	vector<unique_ptr<Expression>> select_list;
+	for (auto &column : op.table.GetColumns().Physical()) {
+		auto index = column.StorageOid();
+		if (has_values && !defaults[index]) {
+			continue;
+		}
+		columns.emplace_back(column.Oid());
+		types.push_back(column.Type());
+		select_list.push_back(projection ? std::move(projection->select_list[index])
+		                                 : make_uniq<BoundReferenceExpression>(column.Type(), index));
+	}
+	if (projection) {
+		projection->types = std::move(types);
+		projection->select_list = std::move(select_list);
+	} else if (columns.size() < defaults.size()) {
+		auto &source = *plan;
+		plan = planner.Make<PhysicalProjection>(std::move(types), std::move(select_list), source.estimated_cardinality);
+		plan->children.push_back(source);
+	}
+	return columns;
+}
+
 PhysicalOperator &QuackCatalog::PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
                                            optional_ptr<PhysicalOperator> plan) {
 	if (op.return_chunk) {
@@ -160,7 +223,8 @@ PhysicalOperator &QuackCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 	if (!op.column_index_map.empty()) {
 		plan = planner.ResolveDefaultsProjection(op, *plan);
 	}
-	auto &insert = planner.Make<QuackInsert>(op, op.table);
+	auto columns = RemoveDefaultValues(planner, op, plan);
+	auto &insert = planner.Make<QuackInsert>(op, op.table, std::move(columns));
 	insert.children.push_back(*plan);
 	ConfigureOrdering(context, insert.Cast<QuackInsert>(), *plan);
 	return insert;

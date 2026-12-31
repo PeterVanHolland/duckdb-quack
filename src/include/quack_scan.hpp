@@ -19,6 +19,7 @@ struct QuackScanBindData : FunctionData {
 		result->qualified_table_name = qualified_table_name;
 		result->column_names = column_names;
 		result->column_types = column_types;
+		result->table_entry = table_entry;
 		return std::move(result);
 	}
 
