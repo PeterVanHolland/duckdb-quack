@@ -157,6 +157,49 @@ from quack_query_by_name('rpc', 'select getvariable(''kept'')')
 statement ok
 RESET disabled_optimizers
 
+# The failed INSERT ends only the server's transaction, so the client's COMMIT must not report success.
+statement ok
+create table lists as select []::INTEGER[] l
+
+statement ok
+SET default_transaction_invalidation_policy = 'SYNTACTIC_ERRORS_DO_NOT_INVALIDATE'
+
+statement ok
+BEGIN
+
+statement ok
+insert into rpc.t values (43)
+
+statement error
+insert into rpc.t select list_reduce(l, lambda a, b: a + b) from lists
+----
+empty input list
+
+statement error
+COMMIT
+----
+cannot commit - the transaction was aborted and is now rolled back
+
+query I
+from rpc.t
+----
+42
+45
+
+# The COMMIT can stand behind a statement that DuckDB runs in an aborted transaction.
+statement ok
+from quack_query_by_name('rpc', 'BEGIN')
+
+statement error
+from quack_query_by_name('rpc', 'SELECT error(''boom'')')
+----
+boom
+
+statement error
+from quack_query_by_name('rpc', 'PREPARE p AS SELECT 1; COMMIT')
+----
+cannot commit - the transaction was aborted and is now rolled back
+
 statement ok
 detach rpc
 

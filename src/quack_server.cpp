@@ -6,6 +6,9 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parsed_data/transaction_info.hpp"
+#include "duckdb/parser/statement/transaction_statement.hpp"
 
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
@@ -63,36 +66,48 @@ QuackConnection::QuackConnection(string connection_id_p, shared_ptr<QuackLogin> 
 struct DetachedResultStream {
 	shared_ptr<QuackResultStream> stream;
 	std::thread thread;
-};
 
-//! Error the buffer, so consumers and parked producers wake. Interrupt the query if it still runs,
-//! then join the producer. Call this WITHOUT the execution lock.
-static void AbortDetachedStatement(QuackConnection &connection, DetachedResultStream detached, const string &reason) {
-	if (detached.stream) {
-		auto was_finished = detached.stream->buffer.Finished();
-		detached.stream->buffer.SetError(ErrorData(ExceptionType::INTERRUPT, reason));
-		if (!was_finished && connection.duckdb_connection) {
-			connection.duckdb_connection->Interrupt();
+	//! Call this WITHOUT the execution lock.
+	void Join() {
+		if (thread.joinable()) {
+			thread.join();
 		}
 	}
-	if (detached.thread.joinable()) {
-		detached.thread.join();
+};
+
+//! Take the statement off the connection. Error its buffer, so consumers and parked producers wake, and
+//! interrupt the query if it still runs. Inside the client's transaction an interrupt would end the
+//! transaction, so the collector ends the query there. Without `wait`, the next statement joins its thread.
+static DetachedResultStream DetachStatement(QuackConnection &connection, const string &reason, bool wait = true)
+    DUCKDB_REQUIRES(connection.statement.lock) {
+	DetachedResultStream detached;
+	detached.stream = std::move(connection.statement.stream);
+	bool interrupt = false;
+	if (detached.stream) {
+		auto &stream = *detached.stream;
+		auto was_finished = stream.buffer.Finished();
+		// The error comes first, so a reader cannot take the early end for the end of the result.
+		stream.buffer.SetError(ErrorData(ExceptionType::INTERRUPT, reason));
+		stream.abandoned = true;
+		interrupt = !was_finished && !stream.in_transaction;
+		// SetError keeps a real failure, so the abort reason does not hide it
+		connection.statement.abort_error = stream.buffer.GetError();
 	}
+	if (interrupt && connection.duckdb_connection) {
+		connection.duckdb_connection->Interrupt();
+	}
+	if (interrupt || wait) {
+		detached.thread = std::move(connection.statement.thread);
+	}
+	return detached;
 }
 
-//! Stop and join the connection's fetch collector. Call this WITHOUT the execution lock.
-static void AbortStatement(QuackConnection &connection, const string &reason) {
+//! Abort the current result stream. Call this WITHOUT the execution lock.
+static void AbortStatement(QuackConnection &connection, const string &reason, bool wait = true) {
 	DetachedResultStream detached;
 	{
 		annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
-		detached.stream = std::move(connection.statement.stream);
-		detached.thread = std::move(connection.statement.thread);
-		if (detached.stream) {
-			// the abort reason must not hide a real failure
-			connection.statement.abort_error = detached.stream->buffer.HasError()
-			                                       ? detached.stream->buffer.GetError()
-			                                       : ErrorData(ExceptionType::INTERRUPT, reason);
-		}
+		detached = DetachStatement(connection, reason, wait);
 	}
 	// The statement can hold a scan that waits for a client batch. Error those streams too.
 	if (connection.duckdb_connection) {
@@ -100,7 +115,7 @@ static void AbortStatement(QuackConnection &connection, const string &reason) {
 			session_state->Streams().Clear(reason);
 		}
 	}
-	AbortDetachedStatement(connection, std::move(detached), reason);
+	detached.Join();
 }
 
 //! Update the cache with what its stream holds. Drops the cache when the result grows past
@@ -123,6 +138,22 @@ static void SyncResultCache(QuackConnection &connection, QuackResultStream &stre
 	connection.SyncCachedRows();
 }
 
+//! The first statement of `sql` that begins or ends a transaction, INVALID when there is none.
+static TransactionType FirstTransactionStatement(const string &sql) {
+	auto parser = Parser::GetBuiltinParser();
+	try {
+		parser.ParseQuery(sql);
+	} catch (std::exception &) {
+		// DuckDB also runs the statements before a syntax error
+	}
+	for (auto &statement : parser.statements) {
+		if (statement->type == StatementType::TRANSACTION_STATEMENT) {
+			return statement->Cast<TransactionStatement>().info->type;
+		}
+	}
+	return TransactionType::INVALID;
+}
+
 //! Runs one client statement with the result collector installed. It holds the execution lock for the
 //! full duration. A statement that returns rows fills the claim buffer in parallel. A statement that
 //! returns a count leaves the count in batch 1, through the fallback below.
@@ -136,6 +167,12 @@ static void DriveQuery(QuackConnection &connection, shared_ptr<QuackResultStream
 	try {
 		unique_lock<mutex> guard(connection.execution_lock);
 		auto &context = *connection.duckdb_connection->context;
+		if (context.transaction.HasActiveTransaction() && ValidChecker::IsInvalidated(context.ActiveTransaction()) &&
+		    FirstTransactionStatement(sql) == TransactionType::COMMIT) {
+			// DuckDB would roll back and report success
+			connection.duckdb_connection->Query("ROLLBACK");
+			throw TransactionException("cannot commit - the transaction was aborted and is now rolled back");
+		}
 
 		// MakeQuackFetchCollector sends the FIRST statement that returns a result into the stream.
 		// Every other statement keeps the default collector.
@@ -206,6 +243,9 @@ static void DriveQuery(QuackConnection &connection, shared_ptr<QuackResultStream
 
 QuackConnection::~QuackConnection() {
 	// Abort and join the query driver before the members go away.
+	if (duckdb_connection) {
+		duckdb_connection->Interrupt();
+	}
 	AbortStatement(*this, "connection closed during fetch");
 }
 
@@ -331,7 +371,7 @@ void QuackServer::SweepExpiredCaches(DatabaseInstance &db) {
 	}
 	vector<CacheExpiryEntry> requeue;
 	vector<unique_ptr<QuackResultCache>> doomed;
-	// Their producer must be aborted, which joins a thread. Do that after the lock is released.
+	// Their producer must be aborted, which can join a thread. Do that after the lock is released.
 	vector<shared_ptr<QuackConnection>> abandoned;
 	for (auto &entry : candidates) {
 		auto connection = GetConnection(entry.connection_id);
@@ -365,7 +405,7 @@ void QuackServer::SweepExpiredCaches(DatabaseInstance &db) {
 	}
 	for (auto &connection : abandoned) {
 		// Releases the query the client walked away from. A later FETCH finds this error.
-		AbortStatement(*connection, "Query was interrupted");
+		AbortStatement(*connection, "Query was interrupted", false);
 	}
 	if (!requeue.empty()) {
 		std::lock_guard<std::mutex> lock(cache_expiry_mutex);
@@ -682,6 +722,8 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		if (!DisconnectConnection(connection.connection_id)) {
 			return make_uniq<ErrorResponse>("Connection does not exist / already disconnected");
 		}
+		// another request can still wait for a statement of this connection
+		connection.duckdb_connection->Interrupt();
 		return make_uniq<SuccessResponse>();
 	}
 	case MessageType::PREPARE_REQUEST: {
@@ -698,6 +740,10 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		auto effective_sql = (authz.value.type().id() == LogicalTypeId::VARCHAR) ? authz.value.GetValue<string>()
 		                                                                         : prepare_request_message.Query();
 
+		if (connection.IsExecuting() && FirstTransactionStatement(effective_sql) == TransactionType::ROLLBACK) {
+			// the transaction ends anyway, so do not wait for a statement that still runs in it
+			connection.duckdb_connection->Interrupt();
+		}
 		// Stop the previous producer first. This joins its thread, so it frees the execution lock.
 		AbortStatement(connection, "superseded by a new query");
 		{
@@ -724,8 +770,7 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			// Install under one lock. A concurrent PREPARE can install a producer after the abort
 			// above, and an assignment over a joinable std::thread would stop the process.
 			annotated_lock_guard<annotated_mutex> guard(connection.statement.lock);
-			superseded.stream = std::move(connection.statement.stream);
-			superseded.thread = std::move(connection.statement.thread);
+			superseded = DetachStatement(connection, "superseded by a new query");
 			connection.statement.stream = stream;
 			connection.statement.query_uuid = prepare_request_message.QueryUUID();
 			connection.statement.abort_error = ErrorData();
@@ -736,7 +781,7 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 			}
 			connection.statement.thread = std::thread(DriveQuery, std::ref(connection), stream, effective_sql);
 		}
-		AbortDetachedStatement(connection, std::move(superseded), "superseded by a new query");
+		superseded.Join();
 
 		if (!stream->WaitBound()) {
 			// planning failed before a collector existed
@@ -972,8 +1017,10 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 				return make_uniq<ErrorResponse>("Attempted to cancel a different query with id '%s' instead of '%s'",
 				                                cancel_request_message.query_uuid, active_query_uuid);
 			}
-			// The interrupt stops the statement that runs now. The next one takes the lock before it starts.
-			connection.duckdb_connection->Interrupt();
+			if (is_wildcard) {
+				// quack_cancel stops the statement that runs now at once, also inside a transaction
+				connection.duckdb_connection->Interrupt();
+			}
 		}
 		{
 			// Take the state lock, so the change of state cannot race that statement's handler.
@@ -984,7 +1031,7 @@ unique_ptr<QuackMessage> QuackServer::HandleMessageInternal(DatabaseInstance &db
 		// Interrupt() cannot wake a producer parked on the buffer's capacity. The abort's SetError
 		// releases it. A client finds a cancel by the "Interrupt" text. This comes last, because it waits for the
 		// statement, and the client can send the next one meanwhile.
-		AbortStatement(connection, "Interrupted: query was cancelled");
+		AbortStatement(connection, "Interrupted: query was cancelled", is_wildcard);
 		return make_uniq<SuccessResponse>();
 	}
 	case MessageType::ACKNOWLEDGEMENT: {
