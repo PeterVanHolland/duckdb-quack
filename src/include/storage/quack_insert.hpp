@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/common/column_index.hpp"
 #include "duckdb/common/index_vector.hpp"
 
 #include "quack_rebalancer_sink.hpp"
@@ -18,13 +19,16 @@ namespace duckdb {
 class QuackInsert : public PhysicalOperator {
 public:
 	//! INSERT INTO
-	QuackInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table);
+	QuackInsert(PhysicalPlan &physical_plan, LogicalOperator &op, TableCatalogEntry &table,
+	            vector<ColumnIndex> columns);
 	//! CREATE TABLE AS
 	QuackInsert(PhysicalPlan &physical_plan, LogicalOperator &op, SchemaCatalogEntry &schema,
 	            unique_ptr<BoundCreateTableInfo> info);
 
 	//! The table to insert into
 	optional_ptr<TableCatalogEntry> table;
+	//! The columns of this table that the rows have
+	vector<ColumnIndex> columns;
 	//! Table schema, in case of CREATE TABLE AS
 	optional_ptr<SchemaCatalogEntry> schema;
 	//! Create table info, in case of CREATE TABLE AS

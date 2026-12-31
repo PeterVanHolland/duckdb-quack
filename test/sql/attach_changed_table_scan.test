@@ -1,0 +1,233 @@
+# name: test/sql/attach_changed_table_scan.test
+# description: a scan does not read a table that another client has changed with the columns that this client knows
+# group: [sql]
+
+include test/template/quack_setup.test_template
+
+statement ok quack_db:quack_server_con
+create table prices as from (values (1, 1.50::decimal(10,2)), (2, 20.00)) v(id, price)
+
+statement ok
+attach {server} as shop (token 'asdf')
+
+statement ok
+create table offers as select range i, 0.0::decimal(10,3) price from range(1, 3)
+
+query II
+select i, p.price from offers join shop.prices p on id = i order by i
+----
+1	1.50
+2	20.00
+
+statement ok quack_db:quack_server_con
+alter table prices alter column price type decimal(10,3)
+
+statement error
+delete from offers using shop.prices p where id = i and p.price > 10
+----
+Table "prices" has changed on the server since this statement was planned, run the statement again
+
+# the statement that failed has made the catalog load again
+query I
+delete from offers using shop.prices p where id = i and p.price > 10
+----
+1
+
+query I
+update offers set price = p.price from shop.prices p where id = i
+----
+1
+
+query II
+from offers
+----
+1	1.500
+
+# types with another id
+foreach before,after integer,double integer,float integer[],float[] integer[],bigint[] integer[],varchar[] varchar[],integer[] integer,varchar
+
+statement ok quack_db:quack_server_con
+create or replace table changed (id integer, v {before})
+
+statement ok
+call quack_clear_cache()
+
+query I
+select count(v) from offers join shop.changed on id = i
+----
+0
+
+statement ok quack_db:quack_server_con
+alter table changed alter column v type {after}
+
+statement ok quack_db:quack_server_con
+insert into changed select 1, if('{after}' like '%[]', '[3]', '3')
+
+statement error
+select v from offers join shop.changed on id = i
+----
+has changed on the server since this statement was planned
+
+query I
+select v::varchar in ('3', '3.0', '[3]', '[3.0]') from offers join shop.changed on id = i
+----
+true
+
+endloop
+
+# columns that are gone or have moved
+foreach columns 10/**/v 20/**/w,1/**/id,10/**/v 1/**/id,20/**/w,10/**/v
+
+statement ok quack_db:quack_server_con
+create or replace table changed as select 1 id, 10 v, 20 w
+
+statement ok
+call quack_clear_cache()
+
+statement ok quack_db:quack_server_con
+create or replace table changed as select {columns}
+
+onlyif columns=10/**/v
+statement error
+select v from offers, shop.changed
+----
+Table "changed" has changed on the server since this statement was planned, run the statement again: Positional reference 2 out of range (total 1 columns)
+
+skipif columns=10/**/v
+statement error
+select v from offers, shop.changed
+----
+has changed on the server since this statement was planned
+
+query I
+select v from offers, shop.changed
+----
+10
+
+endloop
+
+# the names of fields and the values of an ENUM
+statement ok quack_db:quack_server_con
+create or replace table changed as select {'low': 1, 'high': 9} span, 'small'::enum('small', 'large') size
+
+statement ok
+call quack_clear_cache()
+
+statement ok quack_db:quack_server_con
+alter table changed alter column span type struct(high integer, low integer)
+
+statement error
+select changed.span.low from offers, shop.changed
+----
+has changed on the server since this statement was planned
+
+query I
+select changed.span.low from offers, shop.changed
+----
+1
+
+statement ok quack_db:quack_server_con
+alter table changed alter column size type enum('large', 'small')
+
+statement error
+select size from offers, shop.changed
+----
+has changed on the server since this statement was planned
+
+query I
+select size from offers, shop.changed
+----
+small
+
+# a collation
+statement ok quack_db:quack_server_con
+create or replace table changed as select 'A' name
+
+statement ok
+call quack_clear_cache()
+
+query I
+select count(*) from offers, shop.changed where name = 'a'
+----
+0
+
+statement ok quack_db:quack_server_con
+alter table changed alter column name type varchar collate nocase
+
+statement error
+select count(*) from offers, shop.changed where name = 'a'
+----
+has changed on the server since this statement was planned
+
+query I
+select count(*) from offers, shop.changed where name = 'a'
+----
+1
+
+# the letter case of a name, a column behind the others and the collation of a generated column do not matter
+statement ok quack_db:quack_server_con
+create or replace table changed (name varchar collate nocase, label varchar as (name), v integer)
+
+statement ok quack_db:quack_server_con
+insert into changed values ('A', 10)
+
+statement ok
+call quack_clear_cache()
+
+statement ok
+prepare doubled as with p as (select label, v from shop.changed) select a.v + b.v, a.label from p a, p b, offers
+
+query II
+execute doubled
+----
+20	A
+
+statement ok quack_db:quack_server_con
+alter table changed rename column v to "V"
+
+statement ok quack_db:quack_server_con
+alter table changed add column w integer
+
+query II
+execute doubled
+----
+20	A
+
+# a transaction meets the change
+statement ok quack_db:quack_server_con
+alter table changed alter column v type bigint
+
+statement ok
+begin
+
+statement error
+execute doubled
+----
+has changed on the server since this statement was planned
+
+statement ok
+rollback
+
+query II
+execute doubled
+----
+20	A
+
+# the server's own error for a table that is gone, the next statement finds the new one
+statement ok quack_db:quack_server_con
+drop table changed
+
+statement error
+select v from offers, shop.changed
+----
+Table with name changed does not exist
+
+statement ok quack_db:quack_server_con
+create table changed as select 10 v
+
+query I
+select v from offers, shop.changed
+----
+10
+
+include test/template/quack_teardown.test_template
