@@ -129,6 +129,13 @@ public:
 	}
 
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override {
+		// a statement that writes runs to its end, its remaining rows are dropped
+		if (stream->abandoned && properties.IsReadOnly()) {
+			// wake the tasks that wait for an earlier batch to free its memory
+			auto &gstate = input.global_state.Cast<QuackRebalancerGlobalState>();
+			gstate.core->MemoryManager().UpdateMinBatchIndex(NumericLimits<idx_t>::Maximum());
+			return SinkResultType::FINISHED;
+		}
 		return QuackRebalancerSink(context, chunk, input);
 	}
 
@@ -175,6 +182,10 @@ public:
 
 unique_ptr<PhysicalOperator> MakeQuackFetchCollector(ClientContext &context, PreparedStatementData &data,
                                                      shared_ptr<QuackResultStream> stream) {
+	stream->in_transaction = !context.transaction.IsAutoCommit();
+	if (stream->abandoned && !stream->in_transaction) {
+		throw InterruptException();
+	}
 	// The stream carries the FIRST statement that returns a result, as core does for a result chain.
 	// Every other statement keeps the default collector.
 	if (data.properties.return_type != StatementReturnType::QUERY_RESULT || stream->Bound()) {

@@ -1,0 +1,248 @@
+# name: test/sql/attach_transaction_unread_result.test
+# description: a result that the client does not read to the end keeps the client's transaction
+# group: [sql]
+
+# Cancelling a buffered scan can hang on musl.
+require notmusl
+
+include test/template/quack_setup.test_template
+
+# small batches and buffers, so that the server still runs a query when the client stops reading it
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_server_stream_buffer_bytes = 262144;
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_target_batch_bytes = 65536;
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_prepare_inline_rows = 1;
+
+statement ok quack_db:quack_server_con
+CREATE TABLE big AS SELECT range AS i, hash(range) AS pad FROM range(5000000);
+
+statement ok quack_db:quack_server_con
+CREATE VIEW endless AS SELECT i, hash(i) AS pad FROM range(1000000000000) r(i);
+
+# computes for a long time after its last row
+statement ok quack_db:quack_server_con
+CREATE VIEW stuck AS FROM endless WHERE i < 5000000;
+
+statement ok quack_db:quack_server_con
+CREATE TABLE t(i BIGINT);
+
+statement ok quack_db:quack_server_con
+CREATE SEQUENCE seq;
+
+statement ok
+ATTACH {server} AS rpc (TOKEN 'asdf');
+
+statement ok
+CREATE TABLE one_row AS SELECT 1 AS j;
+
+foreach source big endless
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO rpc.t VALUES (1)
+
+query I
+SELECT count(*) FROM (SELECT pad FROM rpc.{source} LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1
+
+query I
+SELECT count(*) FROM rpc.t
+----
+1
+
+# the statement behind the unread result is the COMMIT
+query I
+SELECT count(*) FROM (SELECT pad FROM rpc.{source} LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM rpc.t
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM rpc.t
+
+query I
+SELECT count(*) FROM (SELECT pad FROM rpc.{source} LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM rpc.t
+----
+1
+
+statement ok
+DELETE FROM rpc.t
+
+endloop
+
+# a statement that writes runs to its end
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM (
+  FROM quack_query_by_name('rpc', 'INSERT INTO t SELECT i FROM big RETURNING i, hash(i)', use_transaction = true)
+  LIMIT 1)
+----
+1
+
+query I
+SELECT count(*) FROM (
+  FROM quack_query_by_name('rpc', 'SELECT nextval(''seq''), hash(i) FROM big', use_transaction = true)
+  LIMIT 1)
+----
+1
+
+query I
+FROM quack_query_by_name('rpc', 'SELECT currval(''seq'')', use_transaction = true)
+----
+5000000
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM rpc.t
+----
+5000000
+
+# the server computes without a new row, so only the next statement of the transaction has to wait
+statement ok quack_db:quack_server_con
+RESET GLOBAL quack_server_stream_buffer_bytes;
+
+query II
+SELECT count(*), sleep_ms(500) FROM (SELECT pad FROM rpc.stuck LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1	NULL
+
+query I
+SELECT count(*) FROM rpc.t
+----
+5000000
+
+statement ok
+ATTACH {server} AS rpc2 (TOKEN 'asdf');
+
+foreach cancel true false
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM rpc.t
+
+query II
+SELECT count(*), sleep_ms(500) FROM (SELECT pad FROM rpc.stuck LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1	NULL
+
+onlyif cancel=true
+statement ok con2
+SET VARIABLE conn_id = (
+  SELECT connection_id
+  FROM quack_query_by_name('rpc2',
+    'SELECT connection_id FROM quack_active_connections()
+     WHERE query LIKE ''%stuck%'' AND query NOT LIKE ''%connection_id%''')
+);
+
+onlyif cancel=true
+statement ok con2
+FROM quack_cancel('rpc2', getvariable('conn_id'));
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM rpc.t
+----
+5000000
+
+endloop
+
+# the server also recognizes a ROLLBACK that the client sends as text
+statement ok
+FROM quack_query_by_name('rpc', 'BEGIN');
+
+query II
+SELECT count(*), sleep_ms(500) FROM (SELECT pad FROM rpc.stuck LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1	NULL
+
+statement error
+FROM quack_query_by_name('rpc', 'rollback transaction; SELECT 1 +');
+----
+syntax error at end of input
+
+# the last statement of this text runs behind the transaction, so it stops at once
+foreach source big endless
+
+statement ok
+FROM quack_query_by_name('rpc', 'BEGIN');
+
+query II
+SELECT count(*), sleep_ms(500) FROM (
+  FROM quack_query_by_name('rpc', 'FROM {source}; COMMIT; SELECT count(*) FROM endless WHERE pad = 5')
+  LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1	NULL
+
+query I
+SELECT count(*) FROM rpc.t
+----
+5000000
+
+endloop
+
+# one task computes the only row of its first slice while the other task waits for memory
+statement ok quack_db:quack_server_con
+SET threads = 2;
+
+statement ok quack_db:quack_server_con
+SET GLOBAL scheduler_process_partial = true;
+
+statement ok quack_db:quack_server_con
+SET GLOBAL quack_rebalance_buffer_bytes = 4000000;
+
+statement ok
+SET threads = 4;
+
+statement ok
+SET quack_fetch_read_ahead = 8;
+
+statement ok
+BEGIN
+
+query II
+SELECT count(*), sleep_ms(200) FROM (
+  FROM quack_query_by_name('rpc',
+    'FROM big WHERE CASE WHEN i // 122880 <> 1 THEN true
+                         WHEN i = 122880 + 2048 * 50 THEN sleep_ms(500 + i - i) IS NULL END',
+    use_transaction = true)
+  LEFT JOIN one_row ON i = j LIMIT 1)
+----
+1	NULL
+
+statement ok
+COMMIT
+
+include test/template/quack_teardown.test_template

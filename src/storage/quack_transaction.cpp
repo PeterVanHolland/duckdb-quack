@@ -50,6 +50,54 @@ void QuackTransaction::ForceStart(ClientContext &context) {
 	transaction_state = QuackTransactionState::TRANSACTION_STARTED;
 }
 
+//! Run a request, returns false for the type of error that a role gets when the server refuses it
+static bool TryRequest(const std::function<void()> &request) {
+	try {
+		request();
+	} catch (std::exception &ex) {
+		if (ErrorData(ex).Type() != ExceptionType::INVALID_INPUT) {
+			throw;
+		}
+		return false;
+	}
+	return true;
+}
+
+//! Ask the server whether the session is inside of a transaction, outside of one every statement has its own number
+static bool RunsTransaction(ClientContext &context, QuackCatalog &catalog, QuackClientConnection &connection) {
+	if (connection.RunsTransaction()) {
+		return true;
+	}
+	vector<Value> numbers;
+	auto is_allowed = TryRequest([&]() {
+		while (numbers.size() < 2) {
+			auto result =
+			    catalog.ExecuteCommandInternal(context, connection, "SELECT system.main.current_transaction_id()");
+			numbers.push_back(result->GetRows().GetValue(0, 0));
+		}
+	});
+	if (is_allowed && numbers[0] != numbers[1]) {
+		return false;
+	}
+	// also without an answer, a BEGIN would abort the transaction of a role that is not allowed to ask
+	connection.SetRunsTransaction();
+	return true;
+}
+
+void QuackTransaction::StartForRead(ClientContext &context) {
+	if (context.transaction.IsAutoCommit() || IsStarted() || is_refused) {
+		return;
+	}
+	auto own_connection = quack_catalog.GetClientConnection(context);
+	// sends a ROLLBACK that the session still owes, the server can refuse that one too
+	own_connection->Checkout(context);
+	// the reads can run in a transaction that the user began in the session
+	if (own_connection->InTransaction() && RunsTransaction(context, quack_catalog, *own_connection)) {
+		return;
+	}
+	is_refused = !TryRequest([&]() { ForceStart(context); });
+}
+
 void QuackTransaction::Commit(ClientContext &context) {
 	End(context, "COMMIT");
 }

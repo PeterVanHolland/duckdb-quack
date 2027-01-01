@@ -25,8 +25,13 @@ void GatherQuackScans(ClientContext &context, LogicalOperator &op, QuackOperator
 		if (QuackCatalog::IsQuackScan(table_scan.GetName().GetIdentifierName())) {
 			// add a quack scan
 			auto &bind_data = get.bind_data->Cast<QuackScanBindData>();
-			auto connection_id = bind_data.client_connection->ConnectionId();
-			result.op_info[connection_id].scans.push_back(get);
+			auto connection = bind_data.client_connection;
+			if (bind_data.table_entry) {
+				// its scan runs over the connection that the transaction has then
+				auto &catalog = bind_data.table_entry.get_mutable()->ParentCatalog();
+				connection = catalog.Cast<QuackCatalog>().GetClientConnection(context);
+			}
+			result.op_info[connection->ConnectionId()].scans.push_back(get);
 		}
 	}
 	if (op.type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {

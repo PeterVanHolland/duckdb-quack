@@ -8,9 +8,9 @@ QuackViewCatalogEntry::QuackViewCatalogEntry(Catalog &catalog_p, SchemaCatalogEn
 }
 
 string QuackViewCatalogEntry::CreateViewSQL(const string &catalog_name, const QualifiedName &remote_view_name) {
-	//! This SQL will always be "FROM quack_query({catalog}, 'FROM {remote_view_name}');"
 	auto remote_sql = StringUtil::Format("FROM %s", remote_view_name.ToString());
-	return StringUtil::Format("FROM quack_query_by_name(%s, %s)", SQLString(catalog_name), SQLString(remote_sql));
+	return StringUtil::Format("FROM quack_query_by_name(%s, %s, use_explicit_transaction := true)",
+	                          SQLString(catalog_name), SQLString(remote_sql));
 }
 
 } // namespace duckdb
